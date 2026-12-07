@@ -1,4 +1,4 @@
-//! Claude Sessions — browse every Claude Code session on this machine and
+//! Claudia — browse every Claude Code session on this machine and
 //! resume it in an embedded terminal drawer (VTE, the gnome-terminal engine).
 
 mod sessions;
@@ -18,7 +18,10 @@ thread_local! {
     static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
-const APP_ID: &str = "dev.local.ClaudeSessions";
+const APP_ID: &str = "dev.local.Claudia";
+
+/// App logo, embedded so the top bar works without installed icons.
+const LOGO: &[u8] = include_bytes!("../assets/claudia-128.png");
 
 const CSS: &str = r#"
 .session-icon {
@@ -48,22 +51,10 @@ const CSS: &str = r#"
 .drawer vte-terminal { padding: 8px 12px; }
 .brand-title { font-weight: 800; }
 
-/* Play button: grows + glows on hover, presses in on click. */
-.play-btn {
-    transition: transform 160ms cubic-bezier(0.2, 0.9, 0.3, 1.3),
-                box-shadow 160ms ease-out,
-                background-color 160ms ease-out;
-}
-.play-btn:hover {
-    transform: scale(1.14);
-    box-shadow: 0 0 0 4px alpha(@accent_bg_color, 0.22),
-                0 2px 12px alpha(@accent_bg_color, 0.45);
-}
-.play-btn:active {
-    transform: scale(0.94);
-    box-shadow: 0 0 0 2px alpha(@accent_bg_color, 0.30);
-}
-.play-btn:disabled { box-shadow: none; transform: none; }
+/* Play button: solid green with a white icon on hover. */
+.play-btn { transition: background-color 120ms ease-out, color 120ms ease-out; }
+.play-btn:hover { background: #2ea043; color: #ffffff; box-shadow: none; }
+.play-btn:active { background: #238636; color: #ffffff; box-shadow: none; }
 "#;
 
 /// Used only when the system theme isn't a custom GTK theme.
@@ -112,6 +103,9 @@ fn main() -> glib::ExitCode {
         }
         return glib::ExitCode::SUCCESS;
     }
+    // Makes the window match dev.local.Claudia.desktop, so the dock shows our icon.
+    glib::set_prgname(Some(APP_ID));
+    glib::set_application_name("Claudia");
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_activate(build);
     app.run_with_args::<&str>(&[])
@@ -128,6 +122,7 @@ fn build(gapp: &adw::Application) {
         w.present();
         return;
     }
+    gtk::Window::set_default_icon_name(APP_ID);
     // Follow the system light/dark preference.
     adw::StyleManager::default().set_color_scheme(adw::ColorScheme::Default);
     let display = gdk::Display::default().expect("display");
@@ -142,7 +137,7 @@ fn build(gapp: &adw::Application) {
     sidebar.add_css_class("navigation-sidebar");
     let sidebar_scroll = gtk::ScrolledWindow::builder().child(&sidebar).vexpand(true).build();
 
-    let brand = adw::WindowTitle::new("Claude Sessions", "");
+    let brand = adw::WindowTitle::new("Claudia", "");
     brand.add_css_class("brand-title");
     let sidebar_header = adw::HeaderBar::new();
     sidebar_header.set_title_widget(Some(&brand));
@@ -227,6 +222,14 @@ fn build(gapp: &adw::Application) {
         .icon_name("sidebar-show-symbolic")
         .tooltip_text("Toggle sidebar (F9)")
         .build();
+    if let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)) {
+        let logo = gtk::Image::from_paintable(Some(&texture));
+        logo.set_pixel_size(28);
+        logo.set_margin_start(4);
+        logo.set_margin_end(4);
+        logo.set_tooltip_text(Some("Claudia"));
+        header.pack_start(&logo);
+    }
     header.pack_start(&sidebar_btn);
     header.pack_start(&search_btn);
     let drawer_btn = gtk::ToggleButton::builder()
@@ -288,7 +291,7 @@ fn build(gapp: &adw::Application) {
 
     let window = adw::ApplicationWindow::builder()
         .application(gapp)
-        .title("Claude Sessions")
+        .title("Claudia")
         .default_width(1150)
         .default_height(780)
         .content(&toasts)
@@ -381,10 +384,11 @@ fn build(gapp: &adw::Application) {
     {
         let a = app.clone();
         app.tab_view.connect_close_page(move |view, page| {
-            a.state.borrow_mut().open_tabs.retain(|_, p| p != page);
+            let id = a.state.borrow().open_tabs.iter().find(|(_, p)| *p == page).map(|(id, _)| id.clone());
             view.close_page_finish(page, true);
-            if view.n_pages() <= 1 {
-                a.hide_drawer();
+            if let Some(id) = id {
+                a.state.borrow_mut().open_tabs.remove(&id);
+                a.update_row(&id); // clear the RUNNING pill right away
             }
             a.rescan();
             glib::Propagation::Stop
@@ -394,6 +398,9 @@ fn build(gapp: &adw::Application) {
         let a = app.clone();
         app.tab_view.connect_n_pages_notify(move |v| {
             a.drawer_btn.set_sensitive(v.n_pages() > 0);
+            if v.n_pages() == 0 {
+                a.hide_drawer();
+            }
         });
     }
     {
@@ -623,6 +630,22 @@ impl App {
         self.refilter();
     }
 
+    /// Redraws one session's row (e.g. its RUNNING pill) without touching the rest.
+    fn update_row(self: &Rc<Self>, id: &str) {
+        if MENU_OPEN.get() {
+            self.rebuild_rows(); // defers until the menu closes
+            return;
+        }
+        let idx = self.state.borrow().row_ids.iter().position(|r| r == id);
+        let (Some(idx), Some(s)) = (idx, self.session(id)) else { return };
+        let running = self.state.borrow().open_tabs.contains_key(id);
+        let Some(old) = self.list.row_at_index(idx as i32) else { return };
+        let row = session_row(&s, running);
+        row.set_visible(old.is_visible());
+        self.list.remove(&old);
+        self.list.insert(&row, idx as i32);
+    }
+
     fn refilter(&self) {
         let st = self.state.borrow();
         let q = self.search.text().to_lowercase();
@@ -657,35 +680,21 @@ impl App {
         self.syncing_drawer_btn.set(false);
     }
 
-    fn animate_paned(&self, from: f64, to: f64, done: Option<Box<dyn Fn()>>) {
-        let target = adw::PropertyAnimationTarget::new(&self.paned, "position");
-        let anim = adw::TimedAnimation::new(&self.paned, from, to, 260, target);
-        anim.set_easing(adw::Easing::EaseOutCubic);
-        if let Some(done) = done {
-            anim.connect_done(move |_| done());
-        }
-        anim.play();
-    }
-
+    // The drawer opens and closes in one step: animating it would resize the
+    // terminal every frame, and Claude redraws its whole screen on each resize.
     fn show_drawer(&self) {
         self.set_drawer_btn(true);
         if self.drawer.is_visible() {
             return;
         }
         let h = self.paned.height() as f64;
-        self.paned.set_position(h as i32);
+        self.paned.set_position((h * 0.40).max(160.0) as i32);
         self.drawer.set_visible(true);
-        self.animate_paned(h, (h * 0.40).max(160.0), None);
     }
 
-    fn hide_drawer(self: &Rc<Self>) {
+    fn hide_drawer(&self) {
         self.set_drawer_btn(false);
-        if !self.drawer.is_visible() {
-            return;
-        }
-        let h = self.paned.height() as f64;
-        let a = self.clone();
-        self.animate_paned(self.paned.position() as f64, h, Some(Box::new(move || a.drawer.set_visible(false))));
+        self.drawer.set_visible(false);
     }
 
     fn focus_page(&self, page: &adw::TabPage) {
@@ -744,7 +753,12 @@ impl App {
         let script = format!("claude {claude_args}; exec \"${{SHELL:-bash}}\" -l");
         let view = self.tab_view.clone();
         let p = page.clone();
-        term.connect_child_exited(move |_, _| view.close_page(&p));
+        term.connect_child_exited(move |_, _| {
+            // The shell may be exiting because this tab was already closed.
+            if (0..view.n_pages()).any(|i| view.nth_page(i) == p) {
+                view.close_page(&p);
+            }
+        });
         let a = self.clone();
         let p = page.clone();
         term.spawn_async(
@@ -765,7 +779,10 @@ impl App {
         );
 
         self.focus_page(&page);
-        self.rebuild_rows();
+        if let Some(id) = session_id {
+            let (a, id) = (self.clone(), id.to_owned());
+            glib::idle_add_local_once(move || a.update_row(&id));
+        }
     }
 
     fn session(&self, id: &str) -> Option<Session> {
@@ -935,6 +952,7 @@ fn session_row(s: &Session, running: bool) -> adw::ActionRow {
     play.add_css_class("circular");
     play.add_css_class("suggested-action");
     play.add_css_class("play-btn");
+    play.set_cursor_from_name(Some("pointer"));
     play.set_valign(gtk::Align::Center);
     play.set_action_name(Some("app.resume"));
     play.set_action_target_value(Some(&target));
@@ -978,7 +996,7 @@ fn session_row(s: &Session, running: bool) -> adw::ActionRow {
 fn launch_external(dir: &str, claude_args: &str) -> Result<(), String> {
     let script = format!("claude {claude_args}; exec \"${{SHELL:-bash}}\"");
     let shell_cmd = ["bash", "-lc", script.as_str()];
-    let candidates: Vec<String> = std::env::var("CLAUDE_SESSIONS_TERMINAL")
+    let candidates: Vec<String> = std::env::var("CLAUDIA_TERMINAL")
         .ok()
         .into_iter()
         .chain(
@@ -1004,9 +1022,9 @@ fn launch_external(dir: &str, claude_args: &str) -> Result<(), String> {
             Err(e) => return Err(format!("{term}: {e}")),
         }
     }
-    Err("No supported terminal found. Set CLAUDE_SESSIONS_TERMINAL.".into())
+    Err("No supported terminal found. Set CLAUDIA_TERMINAL.".into())
 }
 
 fn sidebar_hidden_flag() -> std::path::PathBuf {
-    dirs::config_dir().unwrap_or_default().join("claude-sessions").join("sidebar-hidden")
+    dirs::config_dir().unwrap_or_default().join("claudia").join("sidebar-hidden")
 }

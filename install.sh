@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Claude Sessions installer: installs system deps (+ Rust if missing), builds,
+# Claudia installer: installs system deps (+ Rust if missing), builds,
 # installs the binary + app-menu entry, then launches the GUI.
 set -euo pipefail
 
@@ -48,27 +48,35 @@ cargo build --release
 
 # --- 4. Install ---------------------------------------------------------------
 mkdir -p "$BIN_DIR" "$APP_DIR"
-pkill -x claude-sessions 2>/dev/null || true
-install -m755 target/release/claude-sessions "$BIN_DIR/claude-sessions"
+install -m755 target/release/claudia "$BIN_DIR/claudia"
 
-cat > "$APP_DIR/claude-sessions.desktop" <<EOF
+ICON_DIR="$HOME/.local/share/icons/hicolor"
+for n in 48 64 128 256 512; do
+    install -Dm644 "assets/claudia-$n.png" "$ICON_DIR/${n}x$n/apps/dev.local.Claudia.png"
+done
+gtk-update-icon-cache -qtf "$ICON_DIR" 2>/dev/null || true
+
+# Remove the app's old name.
+rm -f "$BIN_DIR/claude-sessions" "$APP_DIR/claude-sessions.desktop"
+
+cat > "$APP_DIR/dev.local.Claudia.desktop" <<EOF
 [Desktop Entry]
-Name=Claude Sessions
+Name=Claudia
 Comment=Browse and resume Claude Code sessions
-Exec=$BIN_DIR/claude-sessions
-Icon=utilities-terminal
+Exec=$BIN_DIR/claudia
+Icon=dev.local.Claudia
 Terminal=false
 Type=Application
-Categories=Development;Utility;
-StartupWMClass=dev.local.ClaudeSessions
+Categories=Development;
+StartupWMClass=dev.local.Claudia
 EOF
 update-desktop-database "$APP_DIR" 2>/dev/null || true
-say "Installed to $BIN_DIR/claude-sessions"
+say "Installed to $BIN_DIR/claudia"
 
 command -v claude >/dev/null || printf '\033[1;33mnote:\033[0m `claude` CLI not found on PATH — install Claude Code so sessions can be resumed.\n'
 
 # --- 5. Launch ----------------------------------------------------------------
 if [ "${1:-}" != "--no-launch" ]; then
-    say "Launching Claude Sessions"
-    setsid -f "$BIN_DIR/claude-sessions" >/dev/null 2>&1 < /dev/null
+    say "Launching Claudia"
+    setsid -f "$BIN_DIR/claudia" >/dev/null 2>&1 < /dev/null
 fi

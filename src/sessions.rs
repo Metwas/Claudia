@@ -1,8 +1,10 @@
 //! Discovers Claude Code sessions from ~/.claude/projects/*/*.jsonl.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
 #[derive(Clone, PartialEq)]
@@ -48,6 +50,28 @@ fn clean_title(s: &str) -> String {
         t.push('…');
     }
     t
+}
+
+type Cache = HashMap<PathBuf, (SystemTime, u64, Option<Session>)>;
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+
+/// Transcripts can be hundreds of MB, so only reread ones that changed.
+fn cached_session(path: &Path) -> Option<Session> {
+    let meta = path.metadata().ok()?;
+    let (mtime, len) = (meta.modified().ok()?, meta.len());
+    let hit = match CACHE.lock().unwrap().get(path) {
+        Some((m, l, s)) if *m == mtime && *l == len => Some(s.clone()),
+        _ => None,
+    };
+    if let Some(mut s) = hit {
+        if let Some(s) = &mut s {
+            s.dir_exists = Path::new(&s.cwd).is_dir();
+        }
+        return s;
+    }
+    let s = parse_session(path);
+    CACHE.lock().unwrap().insert(path.to_owned(), (mtime, len, s.clone()));
+    s
 }
 
 fn parse_session(path: &Path) -> Option<Session> {
@@ -119,7 +143,7 @@ pub fn scan() -> Vec<Session> {
         for f in files.flatten() {
             let p = f.path();
             if p.extension().is_some_and(|e| e == "jsonl") {
-                if let Some(s) = parse_session(&p) {
+                if let Some(s) = cached_session(&p) {
                     out.push(s);
                 }
             }
@@ -150,4 +174,17 @@ pub fn short_path(p: &str) -> String {
 
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "timing check against real sessions"]
+    fn rescan_speed() {
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let n = super::scan().len();
+            println!("{n} sessions in {:?}", t.elapsed());
+        }
+    }
 }
