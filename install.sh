@@ -52,6 +52,7 @@ install -m755 target/release/claudia "$BIN_DIR/claudia"
 
 ICON_DIR="$HOME/.local/share/icons/hicolor"
 for n in 48 64 128 256 512; do
+    [ -f "assets/claudia-$n.png" ] || continue
     install -Dm644 "assets/claudia-$n.png" "$ICON_DIR/${n}x$n/apps/dev.local.Claudia.png"
 done
 gtk-update-icon-cache -qtf "$ICON_DIR" 2>/dev/null || true

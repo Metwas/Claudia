@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::process::Command;
 use std::rc::Rc;
+use theme::Theme;
 use vte4::prelude::*;
 
 thread_local! {
@@ -21,7 +22,11 @@ thread_local! {
 const APP_ID: &str = "dev.local.Claudia";
 
 /// App logo, embedded so the top bar works without installed icons.
-const LOGO: &[u8] = include_bytes!("../assets/claudia-128.png");
+/// `None` when the PNG was missing at build time (see build.rs).
+#[cfg(has_logo)]
+const LOGO: Option<&[u8]> = Some(include_bytes!("../assets/claudia-128.png"));
+#[cfg(not(has_logo))]
+const LOGO: Option<&[u8]> = None;
 
 const CSS: &str = r#"
 .session-icon {
@@ -57,9 +62,6 @@ const CSS: &str = r#"
 .play-btn:active { background: #238636; color: #ffffff; box-shadow: none; }
 "#;
 
-/// Used only when the system theme isn't a custom GTK theme.
-const FALLBACK_ACCENT: &str = "@define-color accent_bg_color #d97757;\n@define-color accent_color #e8946e;\n@define-color accent_fg_color #ffffff;\n";
-
 const PALETTE: [&str; 16] = [
     "#1b1b1b", "#e5534b", "#57ab5a", "#c69026", "#539bf5", "#b083f0", "#39c5cf", "#c9c9c9",
     "#636e7b", "#ff7b72", "#7ee787", "#f2cc60", "#79c0ff", "#d2a8ff", "#56d4dd", "#ffffff",
@@ -88,6 +90,7 @@ struct App {
     drawer: gtk::Box,
     drawer_btn: gtk::ToggleButton,
     tab_view: adw::TabView,
+    theme: Cell<Theme>,
     theme_provider: gtk::CssProvider,
     iface: Option<gio::Settings>,
     loading: Cell<bool>,
@@ -123,8 +126,8 @@ fn build(gapp: &adw::Application) {
         return;
     }
     gtk::Window::set_default_icon_name(APP_ID);
-    // Follow the system light/dark preference.
-    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::Default);
+    let theme = Theme::load();
+    adw::StyleManager::default().set_color_scheme(theme.color_scheme());
     let display = gdk::Display::default().expect("display");
     let theme_provider = gtk::CssProvider::new();
     gtk::style_context_add_provider_for_display(&display, &theme_provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -222,7 +225,7 @@ fn build(gapp: &adw::Application) {
         .icon_name("sidebar-show-symbolic")
         .tooltip_text("Toggle sidebar (F9)")
         .build();
-    if let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)) {
+    if let Some(texture) = LOGO.and_then(|png| gdk::Texture::from_bytes(&glib::Bytes::from_static(png)).ok()) {
         let logo = gtk::Image::from_paintable(Some(&texture));
         logo.set_pixel_size(28);
         logo.set_margin_start(4);
@@ -238,6 +241,19 @@ fn build(gapp: &adw::Application) {
         .sensitive(false)
         .build();
     let refresh_btn = icon_button("view-refresh-symbolic", "Rescan sessions (F5)");
+    let theme_menu = gio::Menu::new();
+    for t in Theme::ALL {
+        theme_menu.append(Some(t.label()), Some(&format!("app.theme::{}", t.id())));
+    }
+    let menu = gio::Menu::new();
+    menu.append_section(Some("Theme"), &theme_menu);
+    let menu_btn = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("Main menu (F10)")
+        .menu_model(&menu)
+        .primary(true)
+        .build();
+    header.pack_end(&menu_btn);
     header.pack_end(&drawer_btn);
     header.pack_end(&refresh_btn);
 
@@ -314,6 +330,7 @@ fn build(gapp: &adw::Application) {
         drawer,
         drawer_btn,
         tab_view,
+        theme: Cell::new(theme),
         theme_provider,
         iface: theme::interface_settings(),
         loading: Cell::new(false),
@@ -502,12 +519,36 @@ impl App {
         simple("toggle-drawer", &["<Ctrl>grave"], Box::new(|a| {
             if a.drawer.is_visible() { a.hide_drawer() } else if a.tab_view.n_pages() > 0 { a.show_drawer() }
         }));
+        // Stateful, so the menu shows the current theme as a radio choice.
+        let act = gio::SimpleAction::new_stateful(
+            "theme",
+            Some(glib::VariantTy::STRING),
+            &self.theme.get().id().to_variant(),
+        );
+        let a = self.clone();
+        act.connect_activate(move |act, p| {
+            let Some(theme) = p.and_then(|v| v.str()).and_then(Theme::from_id) else { return };
+            act.set_state(&theme.id().to_variant());
+            a.set_theme(theme);
+        });
+        gapp.add_action(&act);
+
         simple("quit", &["<Ctrl>q"], Box::new(|a| a.window.close()));
+    }
+
+    fn set_theme(&self, theme: Theme) {
+        self.theme.set(theme);
+        adw::StyleManager::default().set_color_scheme(theme.color_scheme());
+        // Dark -> OLED doesn't change light/dark, so no notify will do this for us.
+        self.apply_theme();
+        if let Err(e) = theme.save() {
+            self.toast(&format!("Couldn't save theme: {e}"));
+        }
     }
 
     fn apply_theme(&self) {
         let dark = adw::StyleManager::default().is_dark();
-        let css = theme::theme_colors_css(self.iface.as_ref(), dark).unwrap_or_else(|| FALLBACK_ACCENT.to_owned());
+        let css = self.theme.get().css(self.iface.as_ref(), dark);
         self.theme_provider.load_from_string(&css);
         for i in 0..self.tab_view.n_pages() {
             if let Some(t) = find_terminal(&self.tab_view.nth_page(i).child()) {
