@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Claudia
+Comment=Browse and resume Claude Code sessions
+Exec=claudia
+Icon=dev.local.Claudia
+Terminal=false
+Categories=Development;
+StartupWMClass=dev.local.Claudia
