@@ -21,6 +21,8 @@ use vte4::prelude::*;
 thread_local! {
     /// True while a row's ⋮ menu is open; rebuilding rows then would destroy it.
     static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
+    /// Set when `GSK_RENDERER` is our doing, so terminals shouldn't inherit it.
+    static OUR_RENDERER: Cell<bool> = const { Cell::new(false) };
     /// Program to start once the app has quit, after an update.
     static RESTART: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
 }
@@ -156,6 +158,7 @@ fn main() -> glib::ExitCode {
         }
         return glib::ExitCode::SUCCESS;
     }
+    prefer_opengl();
     // Makes the window match dev.local.Claudia.desktop, so the dock shows our icon.
     glib::set_prgname(Some(APP_ID));
     glib::set_application_name("Claudia");
@@ -165,9 +168,29 @@ fn main() -> glib::ExitCode {
     drop(app); // gives up the app id, so the new copy doesn't defer to this one
     if let Some(path) = RESTART.take() {
         use std::os::unix::process::CommandExt;
-        eprintln!("Couldn't restart Claudia: {}", Command::new(path).exec());
+        let mut cmd = Command::new(path);
+        if OUR_RENDERER.get() {
+            cmd.env_remove("GSK_RENDERER"); // the new version decides for itself
+        }
+        eprintln!("Couldn't restart Claudia: {}", cmd.exec());
     }
     code
+}
+
+/// GTK 4.16+ may draw with Vulkan, where partial redraws can make text flicker
+/// on some drivers. Prefer OpenGL unless the user chose a renderer.
+/// Call before any thread or window exists.
+fn prefer_opengl() {
+    if std::env::var_os("GSK_RENDERER").is_some() {
+        return;
+    }
+    let renderer = match gtk::minor_version() {
+        0..=15 => return, // already OpenGL by default
+        16..=17 => "ngl",
+        _ => "gl",
+    };
+    std::env::set_var("GSK_RENDERER", renderer);
+    OUR_RENDERER.set(true);
 }
 
 fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
@@ -1042,7 +1065,12 @@ impl App {
                 page.child().remove_css_class("split");
             }
             page.set_tooltip(&glib::markup_escape_text(&short_path(project_root(&first.dir))));
-            page.set_loading(here.iter().any(|p| p.status.get() == Status::Working));
+            // A still icon: a spinner would redraw the tab bar the whole time.
+            let working = here.iter().any(|p| p.status.get() == Status::Working);
+            let icon = gio::ThemedIcon::new(if working { "system-run-symbolic" } else { "utilities-terminal-symbolic" });
+            if !page.icon().is_some_and(|old| old.equal(Some(&icon))) {
+                page.set_icon(Some(&icon));
+            }
             page.set_needs_attention(here.iter().any(|p| p.unseen.get()));
         }
         let count = |s: Status| panes.iter().filter(|p| p.status.get() == s).count();
@@ -1260,7 +1288,8 @@ impl App {
 
         // The title tells us Claude has quit and only the shell is left.
         let script = format!(
-            "claude {}; printf '\\033]0;{EXITED_TITLE}\\007'; exec \"${{SHELL:-bash}}\" -l",
+            "{}claude {}; printf '\\033]0;{EXITED_TITLE}\\007'; exec \"${{SHELL:-bash}}\" -l",
+            if OUR_RENDERER.get() { "unset GSK_RENDERER; " } else { "" },
             launch.args
         );
         let (a, p) = (self.clone(), Rc::downgrade(&pane));
@@ -1613,6 +1642,9 @@ fn launch_external(dir: &str, claude_args: &str) -> Result<(), String> {
     for term in candidates {
         let mut cmd = Command::new(&term);
         cmd.current_dir(dir);
+        if OUR_RENDERER.get() {
+            cmd.env_remove("GSK_RENDERER");
+        }
         match term.as_str() {
             "gnome-terminal" => cmd.arg(format!("--working-directory={dir}")).arg("--").args(shell_cmd),
             "ptyxis" => cmd.arg("--new-window").arg("-d").arg(dir).arg("--").args(shell_cmd),
