@@ -20,11 +20,14 @@ pub struct Session {
     pub dir_exists: bool,
 }
 
-fn projects_dir() -> PathBuf {
+pub fn config_dir() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".claude"))
-        .join("projects")
+}
+
+pub fn projects_dir() -> PathBuf {
+    config_dir().join("projects")
 }
 
 fn text_of(content: &serde_json::Value) -> Option<String> {
@@ -39,7 +42,7 @@ fn text_of(content: &serde_json::Value) -> Option<String> {
     }
 }
 
-fn clean_title(s: &str) -> String {
+pub fn clean_title(s: &str) -> String {
     let line = s
         .lines()
         .map(str::trim)

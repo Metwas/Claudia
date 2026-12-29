@@ -1,14 +1,18 @@
 //! Claudia — browse every Claude Code session on this machine and
 //! resume it in an embedded terminal drawer (VTE, the gnome-terminal engine).
 
+mod agents;
+mod comms;
 mod sessions;
 mod theme;
+mod update;
 
 use adw::prelude::*;
+use agents::{dir_name, in_git_repo, parse_title, project_root, Launch, Pane, Status, EXITED_TITLE};
 use gtk::{gdk, gio, glib, pango};
+use comms::Event;
 use sessions::{ago, scan, shell_quote, short_path, Session};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::process::Command;
 use std::rc::Rc;
 use theme::Theme;
@@ -17,6 +21,8 @@ use vte4::prelude::*;
 thread_local! {
     /// True while a row's ⋮ menu is open; rebuilding rows then would destroy it.
     static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
+    /// Program to start once the app has quit, after an update.
+    static RESTART: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
 }
 
 const APP_ID: &str = "dev.local.Claudia";
@@ -44,6 +50,8 @@ const CSS: &str = r#"
     font-size: 0.8em;
     font-weight: bold;
 }
+.running-pill.waiting { background: alpha(@warning_color, 0.18); color: @warning_color; }
+.running-pill.exited { background: alpha(currentColor, 0.10); color: inherit; }
 .count-badge {
     background: alpha(currentColor, 0.10);
     border-radius: 99px;
@@ -54,6 +62,22 @@ const CSS: &str = r#"
 .drawer { background: @view_bg_color; border-top: 1px solid alpha(@view_fg_color, 0.10); }
 .drawer tabbar .box { background: @headerbar_bg_color; }
 .drawer vte-terminal { padding: 8px 12px; }
+.agent-header { padding: 2px 4px 2px 10px; background: @headerbar_bg_color; border-top: 2px solid transparent; }
+.agent-header button { min-height: 24px; min-width: 24px; padding: 0 4px; }
+.agent-title { opacity: 0.65; }
+.split .agent-pane:focus-within .agent-header { border-top-color: @accent_bg_color; }
+.agent-pane:focus-within .agent-title { opacity: 1; font-weight: bold; }
+.agent-status, .agent-files {
+    background: alpha(currentColor, 0.10);
+    border-radius: 99px;
+    padding: 1px 8px;
+    font-size: 0.8em;
+    font-weight: bold;
+}
+.agent-status.working { background: alpha(@success_color, 0.16); color: @success_color; }
+.agent-status.waiting, .agent-files.shared { background: alpha(@warning_color, 0.18); color: @warning_color; }
+.agent-bubble { border: 1px solid; border-radius: 10px; padding: 5px 12px; margin: 8px 16px; font-weight: bold; }
+.agent-summary { font-size: 0.9em; opacity: 0.8; margin: 0 6px; }
 .brand-title { font-weight: 800; }
 
 /* Play button: solid green with a white icon on hover. */
@@ -67,6 +91,15 @@ const PALETTE: [&str; 16] = [
     "#636e7b", "#ff7b72", "#7ee787", "#f2cc60", "#79c0ff", "#d2a8ff", "#56d4dd", "#ffffff",
 ];
 
+/// A message between agents, for the drawer's message list.
+struct Message {
+    msg_id: Option<String>,
+    from: (String, Option<usize>),
+    to: (String, Option<usize>),
+    text: String,
+    received: bool,
+}
+
 struct State {
     sessions: Vec<Session>,
     /// Session ids currently shown in the list, in row order.
@@ -74,13 +107,25 @@ struct State {
     /// Directory per sidebar row (None = all).
     sidebar_dirs: Vec<Option<String>>,
     dir_filter: Option<String>,
-    /// session id -> open terminal tab
-    open_tabs: HashMap<String, adw::TabPage>,
+    /// Every open agent, across all tabs.
+    panes: Vec<Rc<Pane>>,
+    /// Oldest first.
+    messages: Vec<Message>,
+}
+
+/// What the update banner is currently offering.
+enum UpdateStep {
+    Idle,
+    Available(update::Update),
+    Installing,
+    Installed(std::path::PathBuf),
 }
 
 struct App {
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
+    banner: adw::Banner,
+    update: RefCell<UpdateStep>,
     title: adw::WindowTitle,
     sidebar: gtk::ListBox,
     list: gtk::ListBox,
@@ -90,6 +135,10 @@ struct App {
     drawer: gtk::Box,
     drawer_btn: gtk::ToggleButton,
     tab_view: adw::TabView,
+    summary: gtk::Label,
+    msg_btn: gtk::MenuButton,
+    msg_list: gtk::ListBox,
+    focus_seq: Cell<u64>,
     theme: Cell<Theme>,
     theme_provider: gtk::CssProvider,
     iface: Option<gio::Settings>,
@@ -100,6 +149,7 @@ struct App {
 }
 
 fn main() -> glib::ExitCode {
+    update::init();
     if std::env::args().any(|a| a == "--list") {
         for s in scan() {
             println!("{:>9}  {:<45}  {}  ({})", ago(s.modified), short_path(&s.cwd), s.title, s.id);
@@ -111,7 +161,13 @@ fn main() -> glib::ExitCode {
     glib::set_application_name("Claudia");
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_activate(build);
-    app.run_with_args::<&str>(&[])
+    let code = app.run_with_args::<&str>(&[]);
+    drop(app); // gives up the app id, so the new copy doesn't defer to this one
+    if let Some(path) = RESTART.take() {
+        use std::os::unix::process::CommandExt;
+        eprintln!("Couldn't restart Claudia: {}", Command::new(path).exec());
+    }
+    code
 }
 
 fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
@@ -132,7 +188,7 @@ fn build(gapp: &adw::Application) {
     let theme_provider = gtk::CssProvider::new();
     gtk::style_context_add_provider_for_display(&display, &theme_provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(CSS);
+    provider.load_from_string(&format!("{CSS}{}", agents::colors_css()));
     gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
 
     // ---- Sidebar ----
@@ -144,8 +200,6 @@ fn build(gapp: &adw::Application) {
     brand.add_css_class("brand-title");
     let sidebar_header = adw::HeaderBar::new();
     sidebar_header.set_title_widget(Some(&brand));
-    let new_btn = icon_button("folder-new-symbolic", "New session in a folder…");
-    sidebar_header.pack_end(&new_btn);
 
     let sidebar_tv = adw::ToolbarView::new();
     sidebar_tv.add_top_bar(&sidebar_header);
@@ -190,7 +244,26 @@ fn build(gapp: &adw::Application) {
     tab_bar.set_autohide(false);
     tab_bar.set_expand_tabs(false);
     let drawer_actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    let ext_btn = icon_button("window-new-symbolic", "Open this tab's session in an external terminal");
+    let summary = gtk::Label::new(None);
+    summary.add_css_class("agent-summary");
+    drawer_actions.append(&summary);
+    let msg_list = gtk::ListBox::new();
+    msg_list.set_selection_mode(gtk::SelectionMode::None);
+    let msg_scroll = gtk::ScrolledWindow::builder()
+        .child(&msg_list)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(360)
+        .width_request(420)
+        .build();
+    let msg_btn = gtk::MenuButton::builder()
+        .popover(&gtk::Popover::builder().child(&msg_scroll).build())
+        .tooltip_text("Messages between agents")
+        .visible(false)
+        .css_classes(["flat"])
+        .build();
+    drawer_actions.append(&msg_btn);
+    let ext_btn = icon_button("window-new-symbolic", "Open the focused session in an external terminal");
     let hide_btn = icon_button("go-down-symbolic", "Hide terminal drawer (Ctrl+`)");
     for b in [&ext_btn, &hide_btn] {
         b.add_css_class("flat");
@@ -234,6 +307,8 @@ fn build(gapp: &adw::Application) {
         header.pack_start(&logo);
     }
     header.pack_start(&sidebar_btn);
+    let new_btn = icon_button("folder-new-symbolic", "New session in a folder…");
+    header.pack_start(&new_btn);
     header.pack_start(&search_btn);
     let drawer_btn = gtk::ToggleButton::builder()
         .icon_name("utilities-terminal-symbolic")
@@ -247,6 +322,9 @@ fn build(gapp: &adw::Application) {
     }
     let menu = gio::Menu::new();
     menu.append_section(Some("Theme"), &theme_menu);
+    let update_menu = gio::Menu::new();
+    update_menu.append(Some("Check for Updates"), Some("app.check-updates"));
+    menu.append_section(Some(&format!("Claudia {}", env!("CARGO_PKG_VERSION"))), &update_menu);
     let menu_btn = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .tooltip_text("Main menu (F10)")
@@ -270,6 +348,8 @@ fn build(gapp: &adw::Application) {
     let content_tv = adw::ToolbarView::new();
     content_tv.add_top_bar(&header);
     content_tv.add_top_bar(&search_bar);
+    let banner = adw::Banner::new("");
+    content_tv.add_top_bar(&banner);
     content_tv.set_content(Some(&paned));
 
     // Collapsible sidebar: toggled by the header button / F9, floats over the
@@ -321,6 +401,8 @@ fn build(gapp: &adw::Application) {
     let app = Rc::new(App {
         window,
         toasts,
+        banner,
+        update: RefCell::new(UpdateStep::Idle),
         title,
         sidebar,
         list,
@@ -330,6 +412,10 @@ fn build(gapp: &adw::Application) {
         drawer,
         drawer_btn,
         tab_view,
+        summary,
+        msg_btn,
+        msg_list,
+        focus_seq: Cell::new(0),
         theme: Cell::new(theme),
         theme_provider,
         iface: theme::interface_settings(),
@@ -341,7 +427,8 @@ fn build(gapp: &adw::Application) {
             row_ids: vec![],
             sidebar_dirs: vec![],
             dir_filter: None,
-            open_tabs: HashMap::new(),
+            panes: vec![],
+            messages: vec![],
         }),
     });
 
@@ -390,23 +477,31 @@ fn build(gapp: &adw::Application) {
     {
         let a = app.clone();
         ext_btn.connect_clicked(move |_| {
-            let Some(page) = a.tab_view.selected_page() else { return };
-            let found = a.state.borrow().open_tabs.iter().find(|(_, p)| **p == page).map(|(id, _)| id.clone());
-            match found {
-                Some(id) => a.external(&id),
-                None => a.toast("This tab isn't tied to a saved session yet"),
+            if let Some(pane) = a.active_pane() {
+                a.external(&pane.session_id);
             }
         });
     }
     {
         let a = app.clone();
         app.tab_view.connect_close_page(move |view, page| {
-            let id = a.state.borrow().open_tabs.iter().find(|(_, p)| *p == page).map(|(id, _)| id.clone());
-            view.close_page_finish(page, true);
-            if let Some(id) = id {
-                a.state.borrow_mut().open_tabs.remove(&id);
-                a.update_row(&id); // clear the RUNNING pill right away
+            let closed: Vec<Rc<Pane>> = {
+                let mut st = a.state.borrow_mut();
+                let (closed, open) = std::mem::take(&mut st.panes).into_iter().partition(|p| p.on_page(page));
+                st.panes = open;
+                closed
+            };
+            // Free the terminals now, which ends their processes: the tab bar can
+            // hold on to a closed page for as long as the drawer is hidden.
+            if let Some(bin) = page.child().downcast_ref::<adw::Bin>() {
+                bin.set_child(None::<&gtk::Widget>);
             }
+            view.close_page_finish(page, true);
+            for pane in &closed {
+                a.update_row(&pane.session_id); // clear the status pill right away
+            }
+            a.agents_changed();
+            a.rebuild_sidebar();
             a.rescan();
             glib::Propagation::Stop
         });
@@ -417,6 +512,15 @@ fn build(gapp: &adw::Application) {
             a.drawer_btn.set_sensitive(v.n_pages() > 0);
             if v.n_pages() == 0 {
                 a.hide_drawer();
+            }
+        });
+    }
+    {
+        let a = app.clone();
+        app.tab_view.connect_selected_page_notify(move |_| {
+            // The page is still being built when its first pane isn't in yet.
+            if let Some(pane) = a.active_pane() {
+                a.mark_seen(&pane);
             }
         });
     }
@@ -439,6 +543,33 @@ fn build(gapp: &adw::Application) {
         glib::timeout_add_seconds_local(60, move || match a.upgrade() {
             Some(a) => {
                 a.rebuild_rows();
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
+    }
+
+    {
+        let a = Rc::downgrade(&app);
+        glib::timeout_add_seconds_local(1, move || match a.upgrade() {
+            Some(a) => {
+                a.poll_messages();
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
+    }
+
+    {
+        let a = app.clone();
+        app.banner.connect_button_clicked(move |_| a.update_clicked());
+    }
+    {
+        app.check_updates(false);
+        let a = Rc::downgrade(&app);
+        glib::timeout_add_seconds_local(6 * 60 * 60, move || match a.upgrade() {
+            Some(a) => {
+                a.check_updates(false);
                 glib::ControlFlow::Continue
             }
             None => glib::ControlFlow::Break,
@@ -488,6 +619,7 @@ impl App {
         string_action("resume", Box::new(|a, id| a.resume(id)));
         string_action("external", Box::new(|a, id| a.external(id)));
         string_action("new-in", Box::new(|a, dir| a.new_in(dir)));
+        string_action("resume-split", Box::new(|a, id| a.resume_split(id)));
         string_action("open-folder", Box::new(|a, dir| {
             let uri = gio::File::for_path(dir).uri();
             if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
@@ -518,6 +650,15 @@ impl App {
         simple("rescan", &["F5", "<Ctrl>r"], Box::new(|a| a.rescan()));
         simple("toggle-drawer", &["<Ctrl>grave"], Box::new(|a| {
             if a.drawer.is_visible() { a.hide_drawer() } else if a.tab_view.n_pages() > 0 { a.show_drawer() }
+        }));
+        simple("check-updates", &[], Box::new(|a| a.check_updates(true)));
+        simple("split-right", &["<Ctrl><Shift>e"], Box::new(|a| a.split_active(gtk::Orientation::Horizontal)));
+        simple("split-down", &["<Ctrl><Shift>o"], Box::new(|a| a.split_active(gtk::Orientation::Vertical)));
+        simple("next-agent", &["F6"], Box::new(|a| a.focus_next()));
+        simple("close-agent", &["<Ctrl><Shift>w"], Box::new(|a| {
+            if let Some(pane) = a.active_pane() {
+                a.close_pane(&pane);
+            }
         }));
         // Stateful, so the menu shows the current theme as a radio choice.
         let act = gio::SimpleAction::new_stateful(
@@ -550,10 +691,8 @@ impl App {
         let dark = adw::StyleManager::default().is_dark();
         let css = self.theme.get().css(self.iface.as_ref(), dark);
         self.theme_provider.load_from_string(&css);
-        for i in 0..self.tab_view.n_pages() {
-            if let Some(t) = find_terminal(&self.tab_view.nth_page(i).child()) {
-                self.style_terminal(&t);
-            }
+        for pane in &self.state.borrow().panes {
+            self.style_terminal(&pane.term);
         }
     }
 
@@ -618,8 +757,9 @@ impl App {
 
         let mut dirs_vec: Vec<Option<String>> = vec![None];
         self.sidebar.remove_all();
-        self.sidebar.append(&sidebar_row("view-list-symbolic", "All Sessions", "Every session on this machine", total));
+        self.sidebar.append(&sidebar_row("view-list-symbolic", "All Sessions", "Every session on this machine", total, 0));
         for (dir, n) in &counts {
+            let live = self.state.borrow().panes.iter().filter(|p| p.is_live() && project_root(&p.dir) == dir).count();
             let (icon, label) = if *dir == home {
                 ("user-home-symbolic", "Home".to_string())
             } else {
@@ -629,7 +769,7 @@ impl App {
                     .unwrap_or_else(|| dir.clone());
                 ("folder-symbolic", name)
             };
-            self.sidebar.append(&sidebar_row(icon, &label, &short_path(dir), *n));
+            self.sidebar.append(&sidebar_row(icon, &label, &short_path(dir), *n, live));
             dirs_vec.push(Some(dir.clone()));
         }
 
@@ -662,8 +802,8 @@ impl App {
         self.list.remove_all();
         let mut ids = Vec::new();
         for s in &st.sessions {
-            let running = st.open_tabs.contains_key(&s.id);
-            self.list.append(&session_row(s, running));
+            let status = st.panes.iter().find(|p| p.session_id == s.id).map(|p| p.status.get());
+            self.list.append(&session_row(s, status));
             ids.push(s.id.clone());
         }
         drop(st);
@@ -671,7 +811,7 @@ impl App {
         self.refilter();
     }
 
-    /// Redraws one session's row (e.g. its RUNNING pill) without touching the rest.
+    /// Redraws one session's row (e.g. its status pill) without touching the rest.
     fn update_row(self: &Rc<Self>, id: &str) {
         if MENU_OPEN.get() {
             self.rebuild_rows(); // defers until the menu closes
@@ -679,9 +819,9 @@ impl App {
         }
         let idx = self.state.borrow().row_ids.iter().position(|r| r == id);
         let (Some(idx), Some(s)) = (idx, self.session(id)) else { return };
-        let running = self.state.borrow().open_tabs.contains_key(id);
+        let status = self.pane(id).map(|p| p.status.get());
         let Some(old) = self.list.row_at_index(idx as i32) else { return };
-        let row = session_row(&s, running);
+        let row = session_row(&s, status);
         row.set_visible(old.is_visible());
         self.list.remove(&old);
         self.list.insert(&row, idx as i32);
@@ -738,16 +878,309 @@ impl App {
         self.drawer.set_visible(false);
     }
 
-    fn focus_page(&self, page: &adw::TabPage) {
-        self.tab_view.set_selected_page(page);
-        self.show_drawer();
-        page.child().grab_focus();
-        if let Some(t) = find_terminal(&page.child()) {
-            t.grab_focus();
+    // ---- Updates ----
+
+    fn set_update(&self, step: UpdateStep, text: &str, button: Option<&str>) {
+        self.banner.set_title(text);
+        self.banner.set_button_label(button);
+        self.banner.set_revealed(true);
+        self.update.replace(step);
+    }
+
+    /// `manual`: the user asked, so also report "up to date" and errors.
+    fn check_updates(self: &Rc<Self>, manual: bool) {
+        if !matches!(*self.update.borrow(), UpdateStep::Idle | UpdateStep::Available(_)) {
+            return; // the banner already shows an update in progress
+        }
+        let a = self.clone();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(update::check).await.unwrap_or_else(|_| Err("internal error".into()));
+            if !matches!(*a.update.borrow(), UpdateStep::Idle | UpdateStep::Available(_)) {
+                return;
+            }
+            match result {
+                Ok(Some(u)) => {
+                    let text = format!("Claudia {} is available", u.version);
+                    let button = if update::can_install() { "Update" } else { "View Release" };
+                    a.set_update(UpdateStep::Available(u), &text, Some(button));
+                }
+                Ok(None) if manual => a.toast("Claudia is up to date"),
+                Err(e) if manual => a.toast(&format!("Couldn't check for updates: {e}")),
+                _ => {}
+            }
+        });
+    }
+
+    fn update_clicked(self: &Rc<Self>) {
+        let step = self.update.replace(UpdateStep::Idle);
+        match step {
+            UpdateStep::Available(u) if !update::can_install() => {
+                self.update.replace(UpdateStep::Available(u));
+                if let Err(e) = gio::AppInfo::launch_default_for_uri(update::RELEASES_PAGE, None::<&gio::AppLaunchContext>) {
+                    self.toast(&format!("Couldn't open the browser: {e}"));
+                }
+            }
+            UpdateStep::Available(u) => {
+                self.set_update(UpdateStep::Installing, &format!("Downloading Claudia {}…", u.version), None);
+                let a = self.clone();
+                glib::spawn_future_local(async move {
+                    let job = u.clone();
+                    let result = gio::spawn_blocking(move || update::install(&job)).await;
+                    match result.unwrap_or_else(|_| Err("internal error".into())) {
+                        Ok(path) => {
+                            let text = format!("Claudia {} is installed", u.version);
+                            a.set_update(UpdateStep::Installed(path), &text, Some("Restart"));
+                        }
+                        Err(e) => a.set_update(UpdateStep::Available(u), &format!("Update failed: {e}"), Some("Try Again")),
+                    }
+                });
+            }
+            UpdateStep::Installed(path) => {
+                self.update.replace(UpdateStep::Installed(path.clone()));
+                self.restart(path);
+            }
+            other => {
+                self.update.replace(other);
+            }
         }
     }
 
-    fn open_terminal(self: &Rc<Self>, dir: &str, claude_args: &str, title: &str, session_id: Option<&str>) {
+    /// Restarts into the new version, asking first if that would stop agents.
+    fn restart(self: &Rc<Self>, path: std::path::PathBuf) {
+        let quit = move |a: &App| {
+            RESTART.set(Some(path.clone()));
+            if let Some(app) = a.window.application() {
+                app.quit();
+            }
+        };
+        let live = self.state.borrow().panes.iter().filter(|p| p.is_live()).count();
+        if live == 0 {
+            quit(self);
+            return;
+        }
+        let dialog = adw::AlertDialog::new(
+            Some("Restart Claudia?"),
+            Some(&format!(
+                "This stops {live} open agent{}. You can resume the sessions afterwards, or restart later.",
+                if live == 1 { "" } else { "s" }
+            )),
+        );
+        dialog.add_responses(&[("cancel", "Later"), ("restart", "Restart")]);
+        dialog.set_response_appearance("restart", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let a = self.clone();
+        dialog.connect_response(None, move |_, resp| {
+            if resp == "restart" {
+                quit(&a);
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    // ---- Agents ----
+
+    fn pane(&self, session_id: &str) -> Option<Rc<Pane>> {
+        self.state.borrow().panes.iter().find(|p| p.session_id == session_id).cloned()
+    }
+
+    fn panes_on(&self, page: &adw::TabPage) -> Vec<Rc<Pane>> {
+        self.state.borrow().panes.iter().filter(|p| p.on_page(page)).cloned().collect()
+    }
+
+    /// The most recently focused agent in the selected tab.
+    fn active_pane(&self) -> Option<Rc<Pane>> {
+        let page = self.tab_view.selected_page()?;
+        self.panes_on(&page).into_iter().max_by_key(|p| p.focus_seq.get())
+    }
+
+    fn focus_pane(&self, pane: &Pane) {
+        self.touch(pane);
+        if let Some(page) = pane.page.borrow().as_ref() {
+            self.tab_view.set_selected_page(page);
+        }
+        self.show_drawer();
+        pane.term.grab_focus();
+    }
+
+    fn touch(&self, pane: &Pane) {
+        self.focus_seq.set(self.focus_seq.get() + 1);
+        pane.focus_seq.set(self.focus_seq.get());
+    }
+
+    fn mark_seen(&self, pane: &Pane) {
+        if pane.unseen.replace(false) {
+            self.agents_changed();
+        }
+    }
+
+    fn focus_next(&self) {
+        let (Some(page), Some(active)) = (self.tab_view.selected_page(), self.active_pane()) else { return };
+        let panes = self.panes_on(&page);
+        let i = panes.iter().position(|p| Rc::ptr_eq(p, &active)).unwrap_or(0);
+        self.focus_pane(&panes[(i + 1) % panes.len()]);
+    }
+
+    /// Refreshes everything that describes agents: pane headers, tabs, summary.
+    fn agents_changed(&self) {
+        let panes = self.state.borrow().panes.clone();
+        for p in &panes {
+            let shared = p.is_live()
+                && p.worktree.is_none()
+                && panes.iter().any(|o| !Rc::ptr_eq(o, p) && o.is_live() && o.worktree.is_none() && o.dir == p.dir);
+            p.render(shared);
+        }
+        for i in 0..self.tab_view.n_pages() {
+            let page = self.tab_view.nth_page(i);
+            let here: Vec<&Rc<Pane>> = panes.iter().filter(|p| p.on_page(&page)).collect();
+            let Some(first) = here.first() else { continue };
+            if here.len() > 1 {
+                page.set_title(&format!("{} · {} agents", dir_name(project_root(&first.dir)), here.len()));
+                page.child().add_css_class("split");
+            } else {
+                page.set_title(&first.title.borrow());
+                page.child().remove_css_class("split");
+            }
+            page.set_tooltip(&glib::markup_escape_text(&short_path(project_root(&first.dir))));
+            page.set_loading(here.iter().any(|p| p.status.get() == Status::Working));
+            page.set_needs_attention(here.iter().any(|p| p.unseen.get()));
+        }
+        let count = |s: Status| panes.iter().filter(|p| p.status.get() == s).count();
+        let live = panes.iter().filter(|p| p.is_live()).count();
+        let mut parts = vec![format!("{live} agent{}", if live == 1 { "" } else { "s" })];
+        for (n, what) in [(count(Status::Working), "working"), (count(Status::Waiting), "your turn")] {
+            if n > 0 {
+                parts.push(format!("{n} {what}"));
+            }
+        }
+        self.summary.set_label(&parts.join(" · "));
+    }
+
+    fn title_changed(self: &Rc<Self>, pane: &Rc<Pane>, title: &str) {
+        let Some((status, topic)) = parse_title(title) else { return };
+        let old = pane.status.replace(status);
+        let retitled = topic.is_some_and(|t| pane.title.replace(t.clone()) != t);
+        if old == status && !retitled {
+            return; // just the spinner turning
+        }
+        if old == Status::Working && status != Status::Working && !pane.term.has_focus() {
+            pane.unseen.set(true);
+        } else if status == Status::Working {
+            pane.unseen.set(false);
+        }
+        self.agents_changed();
+        if old != status {
+            if self.session(&pane.session_id).is_none() {
+                self.rescan(); // a new session was just saved
+            }
+            self.update_row(&pane.session_id);
+            if (old == Status::Exited) != (status == Status::Exited) {
+                self.rebuild_sidebar();
+            }
+        }
+    }
+
+    /// Shows messages the open agents have sent each other since the last poll.
+    fn poll_messages(&self) {
+        let panes = self.state.borrow().panes.clone();
+        let mut events = Vec::new();
+        for p in &panes {
+            events.extend(p.tail.borrow_mut().poll().into_iter().map(|e| (p.clone(), e)));
+        }
+        if events.is_empty() {
+            return;
+        }
+        let peers = comms::peers();
+        let open = |session: Option<&str>| panes.iter().find(|p| Some(p.session_id.as_str()) == session);
+        for (pane, event) in events {
+            let me = (pane.title.borrow().clone(), Some(pane.color));
+            match event {
+                Event::Sent { msg_id, to, text } => {
+                    let to = comms::bare_name(&to).to_owned();
+                    // Names needn't be unique; only colour the match when it is certain.
+                    let mut named = peers.iter().filter(|p| p.name == to);
+                    let peer = named.next().filter(|_| named.next().is_none());
+                    let color = open(peer.map(|p| p.session_id.as_str())).map(|p| p.color);
+                    pane.show_bubble(&format!("→ To {to}: {text}"), color);
+                    let mut st = self.state.borrow_mut();
+                    let known = msg_id.is_some() && st.messages.iter().any(|m| m.msg_id == msg_id);
+                    if !known {
+                        st.messages.push(Message { msg_id, from: me, to: (to, color), text, received: false });
+                    }
+                }
+                Event::Received { msg_id, from, from_pid, text } => {
+                    let peer = peers.iter().find(|p| Some(p.pid) == from_pid);
+                    let color = open(peer.map(|p| p.session_id.as_str())).map(|p| p.color);
+                    pane.show_bubble(&format!("← From {from}: {text}"), color);
+                    let mut st = self.state.borrow_mut();
+                    match st.messages.iter_mut().find(|m| m.msg_id.as_ref() == Some(&msg_id)) {
+                        Some(m) => {
+                            m.received = true;
+                            m.to = me;
+                        }
+                        None => st.messages.push(Message {
+                            msg_id: Some(msg_id),
+                            from: (from, color),
+                            to: me,
+                            text,
+                            received: true,
+                        }),
+                    }
+                }
+            }
+        }
+        let mut st = self.state.borrow_mut();
+        let extra = st.messages.len().saturating_sub(100);
+        st.messages.drain(..extra);
+        self.msg_list.remove_all();
+        for m in st.messages.iter().rev() {
+            self.msg_list.append(&message_row(m));
+        }
+        self.msg_btn.set_label(&format!("⇄ {}", st.messages.len()));
+        self.msg_btn.set_visible(true);
+    }
+
+    fn split_active(self: &Rc<Self>, orientation: gtk::Orientation) {
+        if let Some(pane) = self.active_pane() {
+            self.split_pane(&pane, orientation, false);
+        }
+    }
+
+    /// Starts another agent on the same project, next to `pane`.
+    fn split_pane(self: &Rc<Self>, pane: &Rc<Pane>, orientation: gtk::Orientation, own_worktree: bool) {
+        // Until Claude creates it, only the pane knows which worktree it is in.
+        let dir = match &pane.worktree {
+            Some(w) => {
+                let wt = format!("{}/.claude/worktrees/{w}", project_root(&pane.dir));
+                if std::path::Path::new(&wt).is_dir() { wt } else { pane.dir.clone() }
+            }
+            None => pane.dir.clone(),
+        };
+        self.open_agent(new_launch(&dir, own_worktree), Some((pane, orientation)));
+    }
+
+    fn close_pane(self: &Rc<Self>, pane: &Rc<Pane>) {
+        let Some(page) = pane.page.borrow().clone() else { return };
+        if self.panes_on(&page).len() <= 1 {
+            self.tab_view.close_page(&page);
+            return;
+        }
+        self.state.borrow_mut().panes.retain(|p| !Rc::ptr_eq(p, pane));
+        agents::unsplit(&pane.root);
+        self.agents_changed();
+        self.update_row(&pane.session_id);
+        self.rebuild_sidebar();
+        if self.tab_view.selected_page().as_ref() == Some(&page) {
+            if let Some(next) = self.active_pane() {
+                next.term.grab_focus();
+            }
+        }
+        self.rescan();
+    }
+
+    /// Runs Claude in a new tab, or beside an existing agent. Handlers only hold
+    /// weak pane references, so a closed terminal is freed and its process ends.
+    fn open_agent(self: &Rc<Self>, launch: Launch, beside: Option<(&Rc<Pane>, gtk::Orientation)>) {
         let term = vte4::Terminal::new();
         term.set_scrollback_lines(20_000);
         term.set_mouse_autohide(true);
@@ -758,8 +1191,9 @@ impl App {
 
         // Ctrl+Shift+C / Ctrl+Shift+V like a normal terminal.
         let keys = gtk::EventControllerKey::new();
-        let t = term.clone();
+        let t = term.downgrade();
         keys.connect_key_pressed(move |_, key, _, mods| {
+            let Some(t) = t.upgrade() else { return glib::Propagation::Proceed };
             let cs = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK;
             if mods & cs == cs {
                 match key.to_lower() {
@@ -778,33 +1212,61 @@ impl App {
         });
         term.add_controller(keys);
 
-        let scroll = gtk::ScrolledWindow::builder()
-            .child(&term)
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .build();
+        let pane = {
+            let color = agents::pick_color(&self.state.borrow().panes);
+            Rc::new(Pane::new(&launch, term.clone(), color))
+        };
+        self.add_pane_actions(&pane);
 
-        let page = self.tab_view.append(&scroll);
-        page.set_title(title);
-        page.set_tooltip(&short_path(dir));
-        page.set_icon(Some(&gio::ThemedIcon::new("utilities-terminal-symbolic")));
-        if let Some(id) = session_id {
-            self.state.borrow_mut().open_tabs.insert(id.to_owned(), page.clone());
-        }
-
-        let script = format!("claude {claude_args}; exec \"${{SHELL:-bash}}\" -l");
-        let view = self.tab_view.clone();
-        let p = page.clone();
-        term.connect_child_exited(move |_, _| {
-            // The shell may be exiting because this tab was already closed.
-            if (0..view.n_pages()).any(|i| view.nth_page(i) == p) {
-                view.close_page(&p);
+        let focus = gtk::EventControllerFocus::new();
+        let (a, p) = (self.clone(), Rc::downgrade(&pane));
+        focus.connect_enter(move |_| {
+            if let Some(p) = p.upgrade() {
+                a.touch(&p);
+                a.mark_seen(&p);
             }
         });
-        let a = self.clone();
-        let p = page.clone();
+        pane.root.add_controller(focus);
+
+        let (a, p) = (self.clone(), Rc::downgrade(&pane));
+        term.connect_window_title_changed(move |t| {
+            if let (Some(p), Some(title)) = (p.upgrade(), t.window_title()) {
+                a.title_changed(&p, &title);
+            }
+        });
+        let (a, p) = (self.clone(), Rc::downgrade(&pane));
+        term.connect_child_exited(move |_, _| {
+            // The shell may be exiting because this pane was already closed.
+            if let Some(p) = p.upgrade().filter(|p| a.is_open(p)) {
+                a.close_pane(&p);
+            }
+        });
+
+        let page = match beside {
+            Some((at, orientation)) => {
+                agents::split(&at.root, &pane.root, orientation);
+                at.page.borrow().clone()
+            }
+            None => {
+                let bin = adw::Bin::new();
+                bin.set_child(Some(&pane.root));
+                let page = self.tab_view.append(&bin);
+                page.set_icon(Some(&gio::ThemedIcon::new("utilities-terminal-symbolic")));
+                Some(page)
+            }
+        };
+        *pane.page.borrow_mut() = page;
+        self.state.borrow_mut().panes.push(pane.clone());
+
+        // The title tells us Claude has quit and only the shell is left.
+        let script = format!(
+            "claude {}; printf '\\033]0;{EXITED_TITLE}\\007'; exec \"${{SHELL:-bash}}\" -l",
+            launch.args
+        );
+        let (a, p) = (self.clone(), Rc::downgrade(&pane));
         term.spawn_async(
             vte4::PtyFlags::DEFAULT,
-            Some(dir),
+            Some(&launch.dir),
             &["/bin/bash", "-lc", &script],
             &[],
             glib::SpawnFlags::DEFAULT,
@@ -814,16 +1276,51 @@ impl App {
             move |res| {
                 if let Err(e) = res {
                     a.toast(&format!("Failed to start terminal: {e}"));
-                    a.tab_view.close_page(&p);
+                    if let Some(p) = p.upgrade().filter(|p| a.is_open(p)) {
+                        a.close_pane(&p);
+                    }
                 }
             },
         );
 
-        self.focus_page(&page);
-        if let Some(id) = session_id {
-            let (a, id) = (self.clone(), id.to_owned());
-            glib::idle_add_local_once(move || a.update_row(&id));
+        self.agents_changed();
+        self.focus_pane(&pane);
+        let a = self.clone();
+        glib::idle_add_local_once(move || {
+            a.update_row(&pane.session_id);
+            a.rebuild_sidebar();
+        });
+    }
+
+    fn is_open(&self, pane: &Rc<Pane>) -> bool {
+        self.state.borrow().panes.iter().any(|p| Rc::ptr_eq(p, pane))
+    }
+
+    /// Actions behind the pane header's buttons.
+    fn add_pane_actions(self: &Rc<Self>, pane: &Rc<Pane>) {
+        let group = gio::SimpleActionGroup::new();
+        for (name, own_worktree) in [("split", false), ("split-worktree", true)] {
+            let act = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
+            act.set_enabled(!own_worktree || in_git_repo(&pane.dir));
+            let (a, p) = (self.clone(), Rc::downgrade(pane));
+            act.connect_activate(move |_, side| {
+                let down = side.and_then(|v| v.str()) == Some("down");
+                let orientation = if down { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal };
+                if let Some(p) = p.upgrade() {
+                    a.split_pane(&p, orientation, own_worktree);
+                }
+            });
+            group.add_action(&act);
         }
+        let act = gio::SimpleAction::new("close", None);
+        let (a, p) = (self.clone(), Rc::downgrade(pane));
+        act.connect_activate(move |_, _| {
+            if let Some(p) = p.upgrade() {
+                a.close_pane(&p);
+            }
+        });
+        group.add_action(&act);
+        pane.root.insert_action_group("pane", Some(&group));
     }
 
     fn session(&self, id: &str) -> Option<Session> {
@@ -831,9 +1328,8 @@ impl App {
     }
 
     fn resume(self: &Rc<Self>, id: &str) {
-        let existing = self.state.borrow().open_tabs.get(id).cloned();
-        if let Some(page) = existing {
-            self.focus_page(&page);
+        if let Some(pane) = self.pane(id) {
+            self.focus_pane(&pane);
             return;
         }
         let Some(s) = self.session(id) else { return };
@@ -841,7 +1337,29 @@ impl App {
             self.toast("That session's folder no longer exists");
             return;
         }
-        self.open_terminal(&s.cwd, &format!("--resume {}", shell_quote(&s.id)), &s.title, Some(&s.id));
+        self.open_agent(resume_launch(&s), None);
+    }
+
+    /// Resumes a session beside the agents already open on its project.
+    fn resume_split(self: &Rc<Self>, id: &str) {
+        let Some(s) = self.session(id) else { return };
+        let beside = {
+            let st = self.state.borrow();
+            st.panes
+                .iter()
+                .filter(|p| project_root(&p.dir) == project_root(&s.cwd))
+                .max_by_key(|p| p.focus_seq.get())
+                .cloned()
+        };
+        match beside {
+            Some(at) if self.pane(id).is_none() && s.dir_exists => {
+                // Cut across the longer side to keep panes usable.
+                let wide = at.root.width() >= at.root.height();
+                let dir = if wide { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical };
+                self.open_agent(resume_launch(&s), Some((&at, dir)));
+            }
+            _ => self.resume(id),
+        }
     }
 
     fn confirm_remove(self: &Rc<Self>, id: &str) {
@@ -864,10 +1382,9 @@ impl App {
     }
 
     fn remove(self: &Rc<Self>, s: &Session) {
-        // Close its terminal tab first, if open.
-        let page = self.state.borrow_mut().open_tabs.remove(&s.id);
-        if let Some(page) = page {
-            self.tab_view.close_page(&page);
+        // Close its terminal first, if open.
+        if let Some(pane) = self.pane(&s.id) {
+            self.close_pane(&pane);
         }
         // Trash the transcript plus its sibling folder (subagent logs, tool output).
         let side_dir = s.path.with_extension("");
@@ -889,12 +1406,14 @@ impl App {
     }
 
     fn new_in(self: &Rc<Self>, dir: &str) {
-        let name = std::path::Path::new(dir).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "~".into());
-        self.open_terminal(dir, "", &format!("New · {name}"), None);
+        self.open_agent(new_launch(dir, false), None);
     }
 
     fn external(&self, id: &str) {
-        let Some(s) = self.session(id) else { return };
+        let Some(s) = self.session(id) else {
+            self.toast("This agent has no saved session yet");
+            return;
+        };
         if let Err(e) = launch_external(&s.cwd, &format!("--resume {}", shell_quote(&s.id))) {
             self.toast(&e);
         }
@@ -916,21 +1435,57 @@ impl App {
     }
 }
 
-fn find_terminal(w: &gtk::Widget) -> Option<vte4::Terminal> {
-    if let Ok(t) = w.clone().downcast::<vte4::Terminal>() {
-        return Some(t);
+fn resume_launch(s: &Session) -> Launch {
+    Launch {
+        dir: s.cwd.clone(),
+        args: format!("--resume {}", shell_quote(&s.id)),
+        title: s.title.clone(),
+        session_id: s.id.clone(),
+        worktree: None,
     }
-    let mut c = w.first_child();
-    while let Some(ch) = c {
-        if let Some(t) = find_terminal(&ch) {
-            return Some(t);
-        }
-        c = ch.next_sibling();
-    }
-    None
 }
 
-fn sidebar_row(icon: &str, label: &str, tooltip: &str, count: usize) -> gtk::ListBoxRow {
+/// A fresh session. Its id is chosen here so the pane can be matched to its row.
+fn new_launch(dir: &str, own_worktree: bool) -> Launch {
+    let session_id = glib::uuid_string_random().to_string();
+    let mut args = format!("--session-id {session_id}");
+    let worktree = own_worktree.then(|| format!("agent-{}", &session_id[..6]));
+    if let Some(w) = &worktree {
+        args.push_str(&format!(" --worktree {w}"));
+    }
+    // Worktrees branch off the main checkout, even when split from another worktree.
+    let dir = if own_worktree { project_root(dir) } else { dir }.to_owned();
+    Launch { title: format!("New · {}", dir_name(&dir)), dir, args, session_id, worktree }
+}
+
+fn message_row(m: &Message) -> gtk::ListBoxRow {
+    let who = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    for (i, (name, color)) in [&m.from, &m.to].into_iter().enumerate() {
+        if i == 1 {
+            who.append(&gtk::Label::new(Some("→")));
+        }
+        let dot = gtk::Label::new(Some("●"));
+        dot.add_css_class("agent-dot");
+        dot.add_css_class(&agents::color_class(*color));
+        who.append(&dot);
+        let l = gtk::Label::builder().label(name).ellipsize(pango::EllipsizeMode::End).css_classes(["heading"]).build();
+        who.append(&l);
+    }
+    if m.received {
+        let l = gtk::Label::new(Some("✓"));
+        l.set_tooltip_text(Some("Received"));
+        who.append(&l);
+    }
+    let text = gtk::Label::builder().label(&m.text).xalign(0.0).wrap(true).css_classes(["dim-label"]).build();
+    let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    b.set_margin_top(6);
+    b.set_margin_bottom(6);
+    b.append(&who);
+    b.append(&text);
+    gtk::ListBoxRow::builder().child(&b).activatable(false).build()
+}
+
+fn sidebar_row(icon: &str, label: &str, tooltip: &str, count: usize, live: usize) -> gtk::ListBoxRow {
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     b.set_margin_top(4);
     b.set_margin_bottom(4);
@@ -942,6 +1497,13 @@ fn sidebar_row(icon: &str, label: &str, tooltip: &str, count: usize) -> gtk::Lis
         .ellipsize(pango::EllipsizeMode::End)
         .build();
     b.append(&l);
+    if live > 0 {
+        let pill = gtk::Label::new(Some(&format!("● {live}")));
+        pill.add_css_class("running-pill");
+        pill.set_valign(gtk::Align::Center);
+        pill.set_tooltip_text(Some(&format!("{live} agent{} open", if live == 1 { "" } else { "s" })));
+        b.append(&pill);
+    }
     let c = gtk::Label::new(Some(&count.to_string()));
     c.add_css_class("count-badge");
     c.set_valign(gtk::Align::Center);
@@ -950,7 +1512,8 @@ fn sidebar_row(icon: &str, label: &str, tooltip: &str, count: usize) -> gtk::Lis
     row
 }
 
-fn session_row(s: &Session, running: bool) -> adw::ActionRow {
+fn session_row(s: &Session, status: Option<Status>) -> adw::ActionRow {
+    let running = status.is_some();
     let row = adw::ActionRow::new();
     row.set_use_markup(false);
     row.set_title(&s.title);
@@ -978,9 +1541,10 @@ fn session_row(s: &Session, running: bool) -> adw::ActionRow {
     icon.set_valign(gtk::Align::Center);
     row.add_prefix(&icon);
 
-    if running {
-        let pill = gtk::Label::new(Some("RUNNING"));
+    if let Some(status) = status {
+        let pill = gtk::Label::new(Some(&status.label().to_uppercase()));
         pill.add_css_class("running-pill");
+        pill.add_css_class(status.css());
         pill.set_valign(gtk::Align::Center);
         row.add_suffix(&pill);
     }
@@ -1008,6 +1572,7 @@ fn session_row(s: &Session, running: bool) -> adw::ActionRow {
         i
     };
     if s.dir_exists {
+        section.append_item(&item("Resume Beside Project's Agents", "app.resume-split", &target));
         section.append_item(&item("Resume in External Terminal", "app.external", &target));
         section.append_item(&item("New Session in This Folder", "app.new-in", &dir_target));
         section.append_item(&item("Open Folder", "app.open-folder", &dir_target));

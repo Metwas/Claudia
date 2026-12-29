@@ -1,6 +1,6 @@
 [package]
 name = "claudia"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [dependencies]
@@ -9,6 +9,7 @@ adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
 vte4 = { version = "0.10", features = ["v0_76"] }
 serde_json = "1"
 dirs = "6"
+ureq = "3"
 
 [profile.release]
 opt-level = 3

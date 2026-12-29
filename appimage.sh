@@ -63,6 +63,8 @@ cat > "$appdir/AppRun" <<'EOF'
 HERE="$(dirname "$(readlink -f "$0")")"
 # Claudia's terminals inherit this environment. zsh in particular applies ARGV0
 # to every command it runs, so don't let the AppImage runtime's variables leak.
+# Claudia takes CLAUDIA_APPIMAGE, which it needs to update itself, out at startup.
+export CLAUDIA_APPIMAGE="${APPIMAGE:-}"
 unset ARGV0 APPDIR APPIMAGE OWD
 exec "$HERE/usr/bin/claudia" "$@"
 EOF

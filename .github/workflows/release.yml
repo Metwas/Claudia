@@ -1,0 +1,49 @@
+# Builds and publishes a GitHub release, which running copies of Claudia then
+# offer as an update. To release: set `version` in Cargo.toml, commit, then
+#   git tag v0.3.0 && git push origin main v0.3.0
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # Oldest Ubuntu with libadwaita 1.5, so the binary also runs on newer ones.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag matches Cargo.toml
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev desktop-file-utils file
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: |
+          cargo build --release --locked
+          ./appimage.sh --no-build
+          # The bare binary updates copies installed with install.sh.
+          cp target/release/claudia release/claudia-x86_64
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          release/Claudia-x86_64.AppImage release/claudia-x86_64
