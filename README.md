@@ -17,6 +17,8 @@ Claudia is a native Linux app for [Claude Code](https://code.claude.com). It fin
 
 - **All your sessions in one place.** Browse by project, search titles, folders and branches, and resume with one click.
 - **Split terminals.** Put agents next to each other, sharing the same files or each in its own git worktree.
+- **Drag to arrange.** Drag a terminal or tab where you want it, with a preview of where it will land.
+- **Splits that come back.** Open one session and the ones it was split with reopen beside it.
 - **Live status.** See which agents are working, which are waiting for you, and which have exited.
 - **Visible conversations.** When one agent messages another, both terminals light up in the other's colour.
 - **Four themes**, including true black for OLED screens.
@@ -75,6 +77,23 @@ Click the split button in a terminal's header to add another agent, to the right
 
 - **Same files:** the agents share one folder. Good when one is reading or reviewing. A **Shared files** badge reminds you that their edits can collide.
 - **Own worktree:** Claude gives the new agent a separate git worktree and branch, so agents can't overwrite each other's work. You merge the branches afterwards. This needs a git repository.
+
+### Arranging terminals
+
+Drag a terminal by its header, or drag a whole tab down from the tab bar. The spot where it will land is highlighted in the accent colour:
+
+| Drop it | Result |
+|---|---|
+| Near a side of a terminal | Splits that terminal in half. Splitting a half again gives you quarters |
+| Along an outer edge | Takes that whole side of the tab |
+| On the middle of another terminal in the same tab | The two swap places |
+| In the centre of the tab, or on an empty part of the tab bar | Full size, in its own tab |
+
+To move a terminal into another tab, hold it over that tab for a moment until it opens. Drag the divider between terminals to resize them.
+
+### Reopening a split
+
+Claudia remembers how sessions were split when you close the tab or quit. Open any one of them and the whole split comes back. If you close a single agent, it stays closed, but returns to its old place when you open it again.
 
 ### Status
 
@@ -138,7 +157,7 @@ Claudia reads the session files Claude Code already keeps in `~/.claude`. It doe
 
 ## Settings
 
-Claudia stores its settings in `~/.config/claudia`. These environment variables are optional:
+Claudia stores its settings and your splits in `~/.config/claudia`. These environment variables are optional:
 
 | Variable | Purpose |
 |---|---|
@@ -166,6 +185,9 @@ cargo test       # run the tests
 |---|---|
 | `src/main.rs` | Window, session list, terminal drawer and actions |
 | `src/agents.rs` | Agent panes: splitting, status and colours |
+| `src/drag.rs` | Dragging terminals and tabs, and the drop highlight |
+| `src/placement.rs` | Works out where a dragged terminal lands |
+| `src/layout.rs` | Remembers splits between runs |
 | `src/comms.rs` | Finds messages between agents in their transcripts |
 | `src/sessions.rs` | Finds and reads Claude Code sessions |
 | `src/theme.rs` | Themes and GTK theme colours |

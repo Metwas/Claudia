@@ -2,11 +2,14 @@
 //! `gtk::Paned`s inside a tab, so agents on the same project sit side by side.
 
 use crate::comms::Tail;
+use crate::layout::Node;
+use crate::placement::Side;
 use crate::sessions::short_path;
 use adw::prelude::*;
 use gtk::pango;
 use std::cell::{Cell, RefCell};
 use std::path::Path;
+use std::rc::Rc;
 
 /// Window title set by our launch script once Claude quits and leaves a shell.
 pub const EXITED_TITLE: &str = "claudia:agent-exited";
@@ -17,7 +20,7 @@ const COLORS: [&str; 6] = ["#4a90e2", "#a56de2", "#1fa3a3", "#d9589a", "#b08458"
 const OTHER: &str = "other";
 
 /// The least used colour among the open panes.
-pub fn pick_color(panes: &[std::rc::Rc<Pane>]) -> usize {
+pub fn pick_color(panes: &[Rc<Pane>]) -> usize {
     (0..COLORS.len()).min_by_key(|c| panes.iter().filter(|p| p.color == *c).count()).unwrap_or(0)
 }
 
@@ -121,6 +124,8 @@ pub struct Launch {
 
 pub struct Pane {
     pub root: gtk::Box,
+    /// The handle for dragging the pane.
+    pub header: gtk::Box,
     pub term: vte4::Terminal,
     pub page: RefCell<Option<adw::TabPage>>,
     pub session_id: String,
@@ -184,6 +189,9 @@ impl Pane {
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         header.add_css_class("agent-header");
+        header.set_cursor_from_name(Some("grab"));
+        split.set_cursor_from_name(Some("default"));
+        close.set_cursor_from_name(Some("default"));
         let dot = gtk::Label::new(Some("●"));
         dot.add_css_class("agent-dot");
         dot.add_css_class(&color_class(Some(color)));
@@ -219,6 +227,7 @@ impl Pane {
 
         let pane = Pane {
             root,
+            header,
             term,
             page: RefCell::new(None),
             session_id: launch.session_id.clone(),
@@ -241,7 +250,7 @@ impl Pane {
     }
 
     /// Shows a message for a few seconds, tinted with the other agent's colour.
-    pub fn show_bubble(self: &std::rc::Rc<Self>, text: &str, other: Option<usize>) {
+    pub fn show_bubble(self: &Rc<Self>, text: &str, other: Option<usize>) {
         self.clear_bubble();
         let class = color_class(other);
         self.bubble.set_label(text);
@@ -250,7 +259,7 @@ impl Pane {
         self.root.add_css_class(&format!("talk-{class}"));
         let seq = self.bubble_seq.get() + 1;
         self.bubble_seq.set(seq);
-        let pane = std::rc::Rc::downgrade(self);
+        let pane = Rc::downgrade(self);
         gtk::glib::timeout_add_seconds_local_once(8, move || {
             if let Some(p) = pane.upgrade().filter(|p| p.bubble_seq.get() == seq) {
                 p.clear_bubble();
@@ -317,29 +326,110 @@ fn replace(old: &gtk::Widget, new: &gtk::Widget) {
     }
 }
 
-/// Splits `at` in half and puts `new` to its right or below it.
-pub fn split(at: &gtk::Box, new: &gtk::Box, orientation: gtk::Orientation) {
-    let size = if orientation == gtk::Orientation::Horizontal { at.width() } else { at.height() };
-    let paned = gtk::Paned::new(orientation);
+fn length(w: &impl IsA<gtk::Widget>, vertical: bool) -> i32 {
+    if vertical { w.height() } else { w.width() }
+}
+
+fn new_paned(vertical: bool) -> gtk::Paned {
+    let paned = gtk::Paned::new(if vertical { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
     paned.set_shrink_start_child(false);
     paned.set_shrink_end_child(false);
-    replace(at.upcast_ref(), paned.upcast_ref());
-    paned.set_start_child(Some(at));
-    paned.set_end_child(Some(new));
+    paned
+}
+
+/// Splits `at` in half and puts `new` on that side of it. `size` is how long
+/// `at` will be, if its current allocation doesn't say.
+pub fn split(at: &gtk::Widget, new: &gtk::Widget, side: Side, size: Option<i32>) {
+    let size = size.unwrap_or_else(|| length(at, side.vertical()));
+    let paned = new_paned(side.vertical());
+    replace(at, paned.upcast_ref());
+    let (start, end) = if side.before() { (new, at) } else { (at, new) };
+    paned.set_start_child(Some(start));
+    paned.set_end_child(Some(end));
     if size > 0 {
         paned.set_position(size / 2);
+    } else {
+        set_ratio(&paned, 0.5);
     }
 }
 
-/// Takes `root` out of the split tree; its neighbour gets the space.
-pub fn unsplit(root: &gtk::Box) {
-    let Some(paned) = root.parent().and_downcast::<gtk::Paned>() else { return };
+/// Divides `paned` once it knows its size.
+fn set_ratio(paned: &gtk::Paned, ratio: f64) {
+    paned.add_tick_callback(move |p, _| {
+        let size = length(p, p.orientation() == gtk::Orientation::Vertical);
+        if size <= 1 {
+            return gtk::glib::ControlFlow::Continue;
+        }
+        p.set_position((size as f64 * ratio).round() as i32);
+        gtk::glib::ControlFlow::Break
+    });
+}
+
+/// The split a pane is part of, and the widget on its other half.
+pub fn neighbour(root: &gtk::Widget) -> Option<(gtk::Paned, gtk::Widget)> {
+    let paned = root.parent().and_downcast::<gtk::Paned>()?;
     let start = paned.start_child();
-    let sibling = if start.as_ref() == Some(root.upcast_ref()) { paned.end_child() } else { start };
-    paned.set_start_child(None::<&gtk::Widget>);
-    paned.set_end_child(None::<&gtk::Widget>);
-    if let Some(s) = sibling {
-        replace(paned.upcast_ref(), &s);
+    let other = if start.as_ref() == Some(root) { paned.end_child() } else { start }?;
+    Some((paned, other))
+}
+
+/// Takes `root` out of the split tree; its neighbour gets the space.
+pub fn unsplit(root: &gtk::Widget) {
+    if let Some((paned, other)) = neighbour(root) {
+        paned.set_start_child(None::<&gtk::Widget>);
+        paned.set_end_child(None::<&gtk::Widget>);
+        replace(paned.upcast_ref(), &other);
+    }
+}
+
+/// Exchanges two panes of a split tree.
+pub fn swap(a: &gtk::Widget, b: &gtk::Widget) {
+    let gap: gtk::Widget = gtk::Box::new(gtk::Orientation::Horizontal, 0).upcast();
+    replace(a, &gap);
+    replace(b, a);
+    replace(&gap, b);
+}
+
+pub fn holds(tree: &gtk::Widget, pane: &Pane) -> bool {
+    pane.root.upcast_ref::<gtk::Widget>() == tree || pane.root.is_ancestor(tree)
+}
+
+/// The smallest part of the split tree that holds all `panes` of one tab.
+pub fn common_part(panes: &[Rc<Pane>]) -> Option<gtk::Widget> {
+    let mut part: gtk::Widget = panes.first()?.root.clone().upcast();
+    while !panes.iter().all(|p| holds(&part, p)) {
+        part = part.parent().and_downcast::<gtk::Paned>()?.upcast();
+    }
+    Some(part)
+}
+
+/// Describes a split tree so it can be rebuilt later.
+pub fn snapshot(tree: &gtk::Widget, panes: &[Rc<Pane>]) -> Option<Node> {
+    if let Some(p) = tree.downcast_ref::<gtk::Paned>() {
+        let vertical = p.orientation() == gtk::Orientation::Vertical;
+        let size = length(p, vertical);
+        let ratio = if size > 1 { (p.position() as f64 / size as f64).clamp(0.1, 0.9) } else { 0.5 };
+        let part = |w: Option<gtk::Widget>| snapshot(&w?, panes);
+        return match (part(p.start_child()), part(p.end_child())) {
+            (Some(start), Some(end)) => Some(Node::Split { vertical, ratio, start: start.into(), end: end.into() }),
+            (start, end) => start.or(end),
+        };
+    }
+    let pane = panes.iter().find(|p| p.root.upcast_ref::<gtk::Widget>() == tree)?;
+    Some(Node::Leaf(pane.session_id.clone()))
+}
+
+/// Rebuilds a split tree, getting each session's widget from `leaf`.
+pub fn build(node: &Node, leaf: &mut dyn FnMut(&str) -> gtk::Widget) -> gtk::Widget {
+    match node {
+        Node::Leaf(id) => leaf(id),
+        Node::Split { vertical, ratio, start, end } => {
+            let paned = new_paned(*vertical);
+            paned.set_start_child(Some(&build(start, leaf)));
+            paned.set_end_child(Some(&build(end, leaf)));
+            set_ratio(&paned, *ratio);
+            paned.upcast()
+        }
     }
 }
 

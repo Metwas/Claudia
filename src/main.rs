@@ -3,6 +3,9 @@
 
 mod agents;
 mod comms;
+mod drag;
+mod layout;
+mod placement;
 mod sessions;
 mod theme;
 mod update;
@@ -11,6 +14,9 @@ use adw::prelude::*;
 use agents::{dir_name, in_git_repo, parse_title, project_root, Launch, Pane, Status, EXITED_TITLE};
 use gtk::{gdk, gio, glib, pango};
 use comms::Event;
+use drag::{DropArea, Dragging};
+use layout::{Layouts, Node, Seat};
+use placement::Side;
 use sessions::{ago, scan, shell_quote, short_path, Session};
 use std::cell::{Cell, RefCell};
 use std::process::Command;
@@ -79,6 +85,15 @@ const CSS: &str = r#"
 .agent-status.working { background: alpha(@success_color, 0.16); color: @success_color; }
 .agent-status.waiting, .agent-files.shared { background: alpha(@warning_color, 0.18); color: @warning_color; }
 .agent-bubble { border: 1px solid; border-radius: 10px; padding: 5px 12px; margin: 8px 16px; font-weight: bold; }
+.agent-pane.dragged { opacity: 0.5; }
+.drop-hint { background: alpha(@accent_bg_color, 0.30); border: 2px solid @accent_bg_color; border-radius: 10px; }
+.drop-hint > label, .drag-chip {
+    background: @accent_bg_color;
+    color: @accent_fg_color;
+    border-radius: 99px;
+    padding: 5px 14px;
+    font-weight: bold;
+}
 .agent-summary { font-size: 0.9em; opacity: 0.8; margin: 0 6px; }
 .brand-title { font-weight: 800; }
 
@@ -100,6 +115,20 @@ struct Message {
     to: (String, Option<usize>),
     text: String,
     received: bool,
+}
+
+/// Where a new terminal goes in an existing tab.
+struct Seating {
+    /// The part of the split tree it shares space with.
+    at: gtk::Widget,
+    page: adw::TabPage,
+    side: Side,
+}
+
+impl Seating {
+    fn beside(pane: &Pane, side: Side) -> Option<Seating> {
+        Some(Seating { at: pane.root.clone().upcast(), page: pane.page.borrow().clone()?, side })
+    }
 }
 
 struct State {
@@ -137,6 +166,10 @@ struct App {
     drawer: gtk::Box,
     drawer_btn: gtk::ToggleButton,
     tab_view: adw::TabView,
+    tab_bar: adw::TabBar,
+    drop_area: DropArea,
+    dragging: RefCell<Option<Dragging>>,
+    layouts: RefCell<Layouts>,
     summary: gtk::Label,
     msg_btn: gtk::MenuButton,
     msg_list: gtk::ListBox,
@@ -296,8 +329,11 @@ fn build(gapp: &adw::Application) {
 
     let drawer = gtk::Box::new(gtk::Orientation::Vertical, 0);
     drawer.add_css_class("drawer");
-    drawer.append(&tab_bar);
-    drawer.append(&tab_view);
+    let tabs = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    tabs.append(&tab_bar);
+    tabs.append(&tab_view);
+    let drop_area = DropArea::new(&tabs);
+    drawer.append(&drop_area.overlay);
     drawer.set_visible(false);
 
     let paned = gtk::Paned::new(gtk::Orientation::Vertical);
@@ -435,6 +471,10 @@ fn build(gapp: &adw::Application) {
         drawer,
         drawer_btn,
         tab_view,
+        tab_bar,
+        drop_area,
+        dragging: RefCell::new(None),
+        layouts: RefCell::new(Layouts::load()),
         summary,
         msg_btn,
         msg_list,
@@ -508,6 +548,7 @@ fn build(gapp: &adw::Application) {
     {
         let a = app.clone();
         app.tab_view.connect_close_page(move |view, page| {
+            a.save_layouts(); // while the tab's split is still there to record
             let closed: Vec<Rc<Pane>> = {
                 let mut st = a.state.borrow_mut();
                 let (closed, open) = std::mem::take(&mut st.panes).into_iter().partition(|p| p.on_page(page));
@@ -545,6 +586,14 @@ fn build(gapp: &adw::Application) {
             if let Some(pane) = a.active_pane() {
                 a.mark_seen(&pane);
             }
+        });
+    }
+    app.set_up_dragging();
+    {
+        let a = app.clone();
+        app.window.connect_close_request(move |_| {
+            a.save_layouts();
+            glib::Propagation::Proceed
         });
     }
     {
@@ -675,8 +724,8 @@ impl App {
             if a.drawer.is_visible() { a.hide_drawer() } else if a.tab_view.n_pages() > 0 { a.show_drawer() }
         }));
         simple("check-updates", &[], Box::new(|a| a.check_updates(true)));
-        simple("split-right", &["<Ctrl><Shift>e"], Box::new(|a| a.split_active(gtk::Orientation::Horizontal)));
-        simple("split-down", &["<Ctrl><Shift>o"], Box::new(|a| a.split_active(gtk::Orientation::Vertical)));
+        simple("split-right", &["<Ctrl><Shift>e"], Box::new(|a| a.split_active(Side::Right)));
+        simple("split-down", &["<Ctrl><Shift>o"], Box::new(|a| a.split_active(Side::Bottom)));
         simple("next-agent", &["F6"], Box::new(|a| a.focus_next()));
         simple("close-agent", &["<Ctrl><Shift>w"], Box::new(|a| {
             if let Some(pane) = a.active_pane() {
@@ -971,6 +1020,7 @@ impl App {
     /// Restarts into the new version, asking first if that would stop agents.
     fn restart(self: &Rc<Self>, path: std::path::PathBuf) {
         let quit = move |a: &App| {
+            a.save_layouts();
             RESTART.set(Some(path.clone()));
             if let Some(app) = a.window.application() {
                 app.quit();
@@ -1168,14 +1218,14 @@ impl App {
         self.msg_btn.set_visible(true);
     }
 
-    fn split_active(self: &Rc<Self>, orientation: gtk::Orientation) {
+    fn split_active(self: &Rc<Self>, side: Side) {
         if let Some(pane) = self.active_pane() {
-            self.split_pane(&pane, orientation, false);
+            self.split_pane(&pane, side, false);
         }
     }
 
     /// Starts another agent on the same project, next to `pane`.
-    fn split_pane(self: &Rc<Self>, pane: &Rc<Pane>, orientation: gtk::Orientation, own_worktree: bool) {
+    fn split_pane(self: &Rc<Self>, pane: &Rc<Pane>, side: Side, own_worktree: bool) {
         // Until Claude creates it, only the pane knows which worktree it is in.
         let dir = match &pane.worktree {
             Some(w) => {
@@ -1184,7 +1234,7 @@ impl App {
             }
             None => pane.dir.clone(),
         };
-        self.open_agent(new_launch(&dir, own_worktree), Some((pane, orientation)));
+        self.open_agent(new_launch(&dir, own_worktree), Seating::beside(pane, side));
     }
 
     fn close_pane(self: &Rc<Self>, pane: &Rc<Pane>) {
@@ -1194,7 +1244,24 @@ impl App {
             return;
         }
         self.state.borrow_mut().panes.retain(|p| !Rc::ptr_eq(p, pane));
-        agents::unsplit(&pane.root);
+        let root = pane.root.upcast_ref();
+        if let Some((split, other)) = agents::neighbour(root) {
+            let here = self.panes_on(&page);
+            let beside = here.iter().filter(|p| agents::holds(&other, p)).map(|p| p.session_id.clone());
+            self.layouts.borrow_mut().leave_seat(Seat {
+                id: pane.session_id.clone(),
+                beside: beside.collect(),
+                side: Side::new(
+                    split.orientation() == gtk::Orientation::Vertical,
+                    split.start_child().as_ref() == Some(root),
+                ),
+            });
+        }
+        agents::unsplit(root);
+        // Not at once: when the computer shuts down, agents exit one by one
+        // just before we do, and that shouldn't undo the saved split.
+        let a = self.clone();
+        glib::timeout_add_seconds_local_once(2, move || a.save_layouts());
         self.agents_changed();
         self.update_row(&pane.session_id);
         self.rebuild_sidebar();
@@ -1206,9 +1273,82 @@ impl App {
         self.rescan();
     }
 
-    /// Runs Claude in a new tab, or beside an existing agent. Handlers only hold
-    /// weak pane references, so a closed terminal is freed and its process ends.
-    fn open_agent(self: &Rc<Self>, launch: Launch, beside: Option<(&Rc<Pane>, gtk::Orientation)>) {
+    /// Remembers which sessions are split together, for the next time they open.
+    fn save_layouts(&self) {
+        let panes = self.state.borrow().panes.clone();
+        let pages = (0..self.tab_view.n_pages()).map(|i| self.tab_view.nth_page(i));
+        let trees = pages.filter_map(|p| p.child().downcast::<adw::Bin>().ok()?.child());
+        let open = trees.filter_map(|t| agents::snapshot(&t, &panes)).collect();
+        let mut layouts = self.layouts.borrow_mut();
+        layouts.update(open);
+        if let Err(e) = layouts.save() {
+            eprintln!("Couldn't save the split layout: {e}");
+        }
+    }
+
+    fn new_tab(&self, content: &gtk::Widget) -> adw::TabPage {
+        let bin = adw::Bin::new();
+        bin.set_child(Some(content));
+        let page = self.tab_view.append(&bin);
+        page.set_icon(Some(&gio::ThemedIcon::new("utilities-terminal-symbolic")));
+        page
+    }
+
+    /// Runs Claude in a new tab, or beside agents already open.
+    fn open_agent(self: &Rc<Self>, launch: Launch, seating: Option<Seating>) {
+        let pane = self.create_pane(&launch);
+        let page = match seating {
+            Some(s) => {
+                agents::split(&s.at, pane.root.upcast_ref(), s.side, None);
+                s.page
+            }
+            None => self.new_tab(pane.root.upcast_ref()),
+        };
+        pane.page.replace(Some(page));
+        self.run(&pane, &launch);
+        self.opened(&[pane.clone()], &pane);
+    }
+
+    /// Reopens sessions the way they were last split.
+    fn open_group(self: &Rc<Self>, group: &Node, focus: &str) {
+        let mut opened = Vec::new();
+        let tree = agents::build(group, &mut |id| {
+            let session = self.session(id).expect("caller checked the sessions exist");
+            let launch = resume_launch(&session);
+            let pane = self.create_pane(&launch);
+            opened.push((pane.clone(), launch));
+            pane.root.clone().upcast()
+        });
+        let page = self.new_tab(&tree);
+        for (pane, launch) in &opened {
+            pane.page.replace(Some(page.clone()));
+            self.run(pane, launch);
+        }
+        let panes: Vec<Rc<Pane>> = opened.into_iter().map(|(p, _)| p).collect();
+        if let Some(p) = panes.iter().find(|p| p.session_id == focus) {
+            self.opened(&panes, p);
+        }
+        self.toast(&format!("Reopened {} agents that were split together", panes.len()));
+    }
+
+    /// Updates the window after `panes` were added.
+    fn opened(self: &Rc<Self>, panes: &[Rc<Pane>], focus: &Rc<Pane>) {
+        self.agents_changed();
+        self.save_layouts();
+        self.focus_pane(focus);
+        let ids: Vec<String> = panes.iter().map(|p| p.session_id.clone()).collect();
+        let a = self.clone();
+        glib::idle_add_local_once(move || {
+            for id in &ids {
+                a.update_row(id);
+            }
+            a.rebuild_sidebar();
+        });
+    }
+
+    /// Makes a terminal that isn't in a tab yet. Handlers only hold weak pane
+    /// references, so a closed terminal is freed and its process ends.
+    fn create_pane(self: &Rc<Self>, launch: &Launch) -> Rc<Pane> {
         let term = vte4::Terminal::new();
         term.set_scrollback_lines(20_000);
         term.set_mouse_autohide(true);
@@ -1242,9 +1382,10 @@ impl App {
 
         let pane = {
             let color = agents::pick_color(&self.state.borrow().panes);
-            Rc::new(Pane::new(&launch, term.clone(), color))
+            Rc::new(Pane::new(launch, term.clone(), color))
         };
         self.add_pane_actions(&pane);
+        self.make_draggable(&pane);
 
         let focus = gtk::EventControllerFocus::new();
         let (a, p) = (self.clone(), Rc::downgrade(&pane));
@@ -1270,30 +1411,19 @@ impl App {
             }
         });
 
-        let page = match beside {
-            Some((at, orientation)) => {
-                agents::split(&at.root, &pane.root, orientation);
-                at.page.borrow().clone()
-            }
-            None => {
-                let bin = adw::Bin::new();
-                bin.set_child(Some(&pane.root));
-                let page = self.tab_view.append(&bin);
-                page.set_icon(Some(&gio::ThemedIcon::new("utilities-terminal-symbolic")));
-                Some(page)
-            }
-        };
-        *pane.page.borrow_mut() = page;
         self.state.borrow_mut().panes.push(pane.clone());
+        pane
+    }
 
+    fn run(self: &Rc<Self>, pane: &Rc<Pane>, launch: &Launch) {
         // The title tells us Claude has quit and only the shell is left.
         let script = format!(
             "{}claude {}; printf '\\033]0;{EXITED_TITLE}\\007'; exec \"${{SHELL:-bash}}\" -l",
             if OUR_RENDERER.get() { "unset GSK_RENDERER; " } else { "" },
             launch.args
         );
-        let (a, p) = (self.clone(), Rc::downgrade(&pane));
-        term.spawn_async(
+        let (a, p) = (self.clone(), Rc::downgrade(pane));
+        pane.term.spawn_async(
             vte4::PtyFlags::DEFAULT,
             Some(&launch.dir),
             &["/bin/bash", "-lc", &script],
@@ -1311,14 +1441,6 @@ impl App {
                 }
             },
         );
-
-        self.agents_changed();
-        self.focus_pane(&pane);
-        let a = self.clone();
-        glib::idle_add_local_once(move || {
-            a.update_row(&pane.session_id);
-            a.rebuild_sidebar();
-        });
     }
 
     fn is_open(&self, pane: &Rc<Pane>) -> bool {
@@ -1334,9 +1456,9 @@ impl App {
             let (a, p) = (self.clone(), Rc::downgrade(pane));
             act.connect_activate(move |_, side| {
                 let down = side.and_then(|v| v.str()) == Some("down");
-                let orientation = if down { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal };
+                let side = if down { Side::Bottom } else { Side::Right };
                 if let Some(p) = p.upgrade() {
-                    a.split_pane(&p, orientation, own_worktree);
+                    a.split_pane(&p, side, own_worktree);
                 }
             });
             group.add_action(&act);
@@ -1366,7 +1488,22 @@ impl App {
             self.toast("That session's folder no longer exists");
             return;
         }
-        self.open_agent(resume_launch(&s), None);
+        let group = self.layouts.borrow().group_of(id).cloned().and_then(|g| {
+            g.retain(&|m| self.pane(m).is_none() && self.session(m).is_some_and(|s| s.dir_exists))
+        });
+        match group {
+            Some(group @ Node::Split { .. }) => self.open_group(&group, id),
+            _ => self.open_agent(resume_launch(&s), self.old_seat(id)),
+        }
+    }
+
+    /// Where a session that was closed on its own used to be, if its neighbours are open.
+    fn old_seat(&self, id: &str) -> Option<Seating> {
+        let open: Vec<String> = self.state.borrow().panes.iter().map(|p| p.session_id.clone()).collect();
+        let (beside, side) = self.layouts.borrow().seat(id, &open)?;
+        let page = self.pane(beside.first()?)?.page.borrow().clone()?;
+        let panes: Vec<Rc<Pane>> = beside.iter().filter_map(|b| self.pane(b)).filter(|p| p.on_page(&page)).collect();
+        Some(Seating { at: agents::common_part(&panes)?, page, side })
     }
 
     /// Resumes a session beside the agents already open on its project.
@@ -1384,8 +1521,9 @@ impl App {
             Some(at) if self.pane(id).is_none() && s.dir_exists => {
                 // Cut across the longer side to keep panes usable.
                 let wide = at.root.width() >= at.root.height();
-                let dir = if wide { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical };
-                self.open_agent(resume_launch(&s), Some((&at, dir)));
+                let side = if wide { Side::Right } else { Side::Bottom };
+                self.layouts.borrow_mut().forget_seat(id);
+                self.open_agent(resume_launch(&s), Seating::beside(&at, side));
             }
             _ => self.resume(id),
         }
@@ -1415,6 +1553,7 @@ impl App {
         if let Some(pane) = self.pane(&s.id) {
             self.close_pane(&pane);
         }
+        self.layouts.borrow_mut().forget_seat(&s.id);
         // Trash the transcript plus its sibling folder (subagent logs, tool output).
         let side_dir = s.path.with_extension("");
         let mut err = None;
