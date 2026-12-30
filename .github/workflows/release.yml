@@ -46,9 +46,20 @@ jobs:
           # The bare binary updates copies installed with install.sh.
           cp target/release/claudia release/claudia-x86_64
 
+      # What running copies of Claudia read to find updates (see src/update.rs).
+      - name: Describe the release
+        run: |
+          cd release
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          for f in Claudia-x86_64.AppImage claudia-x86_64; do
+            jq -n --arg name "$f" --arg url "$base/$f" --arg sum "sha256:$(sha256sum "$f" | cut -d' ' -f1)" \
+              '{name: $name, browser_download_url: $url, digest: $sum}'
+          done | jq -s --arg tag "$GITHUB_REF_NAME" '{tag_name: $tag, assets: .}' > latest.json
+          cat latest.json
+
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: >
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
-          release/Claudia-x86_64.AppImage release/claudia-x86_64
+          release/Claudia-x86_64.AppImage release/claudia-x86_64 release/latest.json

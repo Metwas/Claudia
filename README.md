@@ -16,6 +16,7 @@ Claudia is a native Linux app for [Claude Code](https://code.claude.com). It fin
 ## Features
 
 - **All your sessions in one place.** Browse by project, search titles, folders and branches, and resume with one click.
+- **Quick clean-up.** Select several sessions and remove them together.
 - **Split terminals.** Put agents next to each other, sharing the same files or each in its own git worktree.
 - **Drag to arrange.** Drag a terminal or tab where you want it, with a preview of where it will land.
 - **Splits that come back.** Open one session and the ones it was split with reopen beside it.
@@ -67,7 +68,12 @@ Click a session to resume it in the terminal drawer. Its **⋮** menu has more:
 | New Session in This Folder | Starts a fresh session there |
 | Open Folder | Shows the project in your file manager |
 | Copy Resume Command | Copies a command you can paste in any terminal |
+| Select | Starts selecting sessions, with this one ticked |
 | Remove Session… | Moves the session to the Trash |
+
+### Removing several sessions
+
+Click the tick button in the header, or `Ctrl`+click a session, to start selecting. Then click the sessions you want and choose **Remove…**. `Shift`+click ticks everything in between, and **Select All** ticks everything the current search or folder shows. Claudia asks before moving them to the Trash.
 
 To start in a folder that has no sessions yet, use the folder button next to the sidebar button.
 
@@ -141,6 +147,8 @@ Pick one from the main menu (`F10`). Terminals change with it.
 | `` Ctrl+` `` | Show or hide the terminal drawer |
 | `Ctrl+F` | Search sessions |
 | `F5` or `Ctrl+R` | Rescan sessions |
+| `Ctrl`+click / `Shift`+click | Select a session / a range of sessions |
+| `Ctrl+A`, `Delete`, `Esc` | While selecting: select all, remove, stop |
 | `F9` | Show or hide the sidebar |
 | `F10` | Main menu |
 | `Ctrl+Q` | Quit |
@@ -188,6 +196,7 @@ cargo test       # run the tests
 | `src/drag.rs` | Dragging terminals and tabs, and the drop highlight |
 | `src/placement.rs` | Works out where a dragged terminal lands |
 | `src/layout.rs` | Remembers splits between runs |
+| `src/select.rs` | Selecting and removing several sessions |
 | `src/comms.rs` | Finds messages between agents in their transcripts |
 | `src/sessions.rs` | Finds and reads Claude Code sessions |
 | `src/theme.rs` | Themes and GTK theme colours |

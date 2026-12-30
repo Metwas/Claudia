@@ -7,7 +7,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const RELEASES_PAGE: &str = "https://github.com/Metwas/Claudia/releases/latest";
-const LATEST: &str = "https://api.github.com/repos/Metwas/Claudia/releases/latest";
+/// Written by the release workflow, in the format of GitHub's API. The API itself
+/// allows only 60 requests an hour per internet connection, shared by everyone on it.
+const LATEST: &str = "https://github.com/Metwas/Claudia/releases/latest/download/latest.json";
 const MAX_SIZE: u64 = 200 * 1024 * 1024;
 
 /// Set by our AppRun to the AppImage's own path.
@@ -61,6 +63,7 @@ fn get(url: &str, timeout: Duration, limit: u64) -> Result<Vec<u8>, String> {
         .call()
         .map_err(|e| match e {
             ureq::Error::StatusCode(404) => "no published release found".to_string(),
+            ureq::Error::StatusCode(403 | 429) => "GitHub is limiting requests, try again later".to_string(),
             e => e.to_string(),
         })?;
     res.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| e.to_string())

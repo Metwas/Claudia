@@ -6,6 +6,7 @@ mod comms;
 mod drag;
 mod layout;
 mod placement;
+mod select;
 mod sessions;
 mod theme;
 mod update;
@@ -17,6 +18,7 @@ use comms::Event;
 use drag::{DropArea, Dragging};
 use layout::{Layouts, Node, Seat};
 use placement::Side;
+use select::Selection;
 use sessions::{ago, scan, shell_quote, short_path, Session};
 use std::cell::{Cell, RefCell};
 use std::process::Command;
@@ -162,6 +164,7 @@ struct App {
     list: gtk::ListBox,
     stack: gtk::Stack,
     search: gtk::SearchEntry,
+    selection: Selection,
     paned: gtk::Paned,
     drawer: gtk::Box,
     drawer_btn: gtk::ToggleButton,
@@ -179,6 +182,7 @@ struct App {
     iface: Option<gio::Settings>,
     loading: Cell<bool>,
     rebuild_pending: Cell<bool>,
+    keeping_place: Cell<bool>,
     syncing_drawer_btn: Cell<bool>,
     state: RefCell<State>,
 }
@@ -337,7 +341,12 @@ fn build(gapp: &adw::Application) {
     drawer.set_visible(false);
 
     let paned = gtk::Paned::new(gtk::Orientation::Vertical);
-    paned.set_start_child(Some(&stack));
+    let selection = Selection::new();
+    let list_area = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    stack.set_vexpand(true);
+    list_area.append(&stack);
+    list_area.append(&selection.bar);
+    paned.set_start_child(Some(&list_area));
     paned.set_end_child(Some(&drawer));
     paned.set_resize_start_child(true);
     paned.set_resize_end_child(false);
@@ -369,6 +378,7 @@ fn build(gapp: &adw::Application) {
     let new_btn = icon_button("folder-new-symbolic", "New session in a folder…");
     header.pack_start(&new_btn);
     header.pack_start(&search_btn);
+    header.pack_start(&selection.button);
     let drawer_btn = gtk::ToggleButton::builder()
         .icon_name("utilities-terminal-symbolic")
         .tooltip_text("Toggle terminal drawer (Ctrl+`)")
@@ -467,6 +477,7 @@ fn build(gapp: &adw::Application) {
         list,
         stack,
         search,
+        selection,
         paned,
         drawer,
         drawer_btn,
@@ -484,6 +495,7 @@ fn build(gapp: &adw::Application) {
         iface: theme::interface_settings(),
         loading: Cell::new(false),
         rebuild_pending: Cell::new(false),
+        keeping_place: Cell::new(false),
         syncing_drawer_btn: Cell::new(false),
         state: RefCell::new(State {
             sessions: vec![],
@@ -514,8 +526,10 @@ fn build(gapp: &adw::Application) {
     {
         let a = app.clone();
         app.list.connect_row_activated(move |_, row| {
-            let id = a.state.borrow().row_ids.get(row.index() as usize).cloned();
-            if let Some(id) = id {
+            let Some(id) = a.row_id(row) else { return };
+            if a.selection.ticked(&id).is_some() {
+                a.toggle_selected(&id);
+            } else {
                 a.resume(&id);
             }
         });
@@ -589,6 +603,7 @@ fn build(gapp: &adw::Application) {
         });
     }
     app.set_up_dragging();
+    app.set_up_selecting(&list_area);
     {
         let a = app.clone();
         app.window.connect_close_request(move |_| {
@@ -698,7 +713,8 @@ impl App {
                 a.toast(&format!("Couldn't open folder: {e}"));
             }
         }));
-        string_action("remove", Box::new(|a, id| a.confirm_remove(id)));
+        string_action("remove", Box::new(|a, id| a.confirm_remove(a.session(id).into_iter().collect())));
+        string_action("select", Box::new(|a, id| a.toggle_selected(id)));
         string_action("copy", Box::new(|a, id| {
             let cwd = a.state.borrow().sessions.iter().find(|s| s.id == id).map(|s| s.cwd.clone());
             if let Some(cwd) = cwd {
@@ -804,7 +820,8 @@ impl App {
         }
         let a = self.clone();
         glib::spawn_future_local(async move {
-            let sessions = gio::spawn_blocking(scan).await.unwrap_or_default();
+            let mut sessions = gio::spawn_blocking(scan).await.unwrap_or_default();
+            sessions.retain(|s| s.path.exists()); // some may have been removed meanwhile
             a.loading.set(false);
             if a.state.borrow().sessions == sessions && !a.state.borrow().row_ids.is_empty() {
                 return; // nothing changed — don't churn the UI
@@ -870,17 +887,44 @@ impl App {
             }
             return;
         }
+        self.keep_place();
         let st = self.state.borrow();
+        self.selection.keep_only(&st.sessions);
         self.list.remove_all();
         let mut ids = Vec::new();
         for s in &st.sessions {
             let status = st.panes.iter().find(|p| p.session_id == s.id).map(|p| p.status.get());
-            self.list.append(&session_row(s, status));
+            self.list.append(&session_row(s, status, self.selection.ticked(&s.id)));
             ids.push(s.id.clone());
         }
         drop(st);
         self.state.borrow_mut().row_ids = ids;
         self.refilter();
+    }
+
+    /// Call before replacing rows. GTK loses the focused row and scrolls elsewhere,
+    /// so this puts both back once the new rows have been laid out.
+    fn keep_place(self: &Rc<Self>) {
+        let Some(scroll) = self.list.ancestor(gtk::ScrolledWindow::static_type()) else { return };
+        if self.keeping_place.replace(true) {
+            return;
+        }
+        let adj = scroll.downcast::<gtk::ScrolledWindow>().unwrap().vadjustment();
+        let top = adj.value();
+        let focused = self.list.focus_child().and_downcast::<gtk::ListBoxRow>().and_then(|r| self.row_id(&r));
+        let a = self.clone();
+        glib::idle_add_local_once(move || {
+            a.keeping_place.set(false);
+            // Unless the focus has since gone somewhere else, such as a terminal.
+            let lost = gtk::prelude::GtkWindowExt::focus(&a.window).is_none_or(|w| w.is_ancestor(&a.list));
+            if let (true, Some(id)) = (lost, focused) {
+                let idx = a.state.borrow().row_ids.iter().position(|r| *r == id);
+                if let Some(row) = idx.and_then(|i| a.list.row_at_index(i as i32)) {
+                    row.grab_focus();
+                }
+            }
+            adj.set_value(top);
+        });
     }
 
     /// Redraws one session's row (e.g. its status pill) without touching the rest.
@@ -893,8 +937,9 @@ impl App {
         let (Some(idx), Some(s)) = (idx, self.session(id)) else { return };
         let status = self.pane(id).map(|p| p.status.get());
         let Some(old) = self.list.row_at_index(idx as i32) else { return };
-        let row = session_row(&s, status);
+        let row = session_row(&s, status, self.selection.ticked(id));
         row.set_visible(old.is_visible());
+        self.keep_place();
         self.list.remove(&old);
         self.list.insert(&row, idx as i32);
     }
@@ -923,6 +968,8 @@ impl App {
         if !self.loading.get() || !st.sessions.is_empty() {
             self.stack.set_visible_child_name(if visible == 0 { "empty" } else { "list" });
         }
+        drop(st);
+        self.selection_changed();
     }
 
     // ---- Drawer ----
@@ -1529,46 +1576,35 @@ impl App {
         }
     }
 
-    fn confirm_remove(self: &Rc<Self>, id: &str) {
-        let Some(s) = self.session(id) else { return };
-        let dialog = adw::AlertDialog::new(
-            Some("Remove Session?"),
-            Some(&format!("“{}” will be moved to the Trash. You can restore it from there.", s.title)),
-        );
-        dialog.add_responses(&[("cancel", "Cancel"), ("remove", "Remove")]);
-        dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_close_response("cancel");
-        let a = self.clone();
-        dialog.connect_response(None, move |_, resp| {
-            if resp == "remove" {
-                a.remove(&s);
-            }
-        });
-        dialog.present(Some(&self.window));
-    }
-
-    fn remove(self: &Rc<Self>, s: &Session) {
-        // Close its terminal first, if open.
-        if let Some(pane) = self.pane(&s.id) {
-            self.close_pane(&pane);
-        }
-        self.layouts.borrow_mut().forget_seat(&s.id);
-        // Trash the transcript plus its sibling folder (subagent logs, tool output).
-        let side_dir = s.path.with_extension("");
+    fn remove(self: &Rc<Self>, chosen: &[Session]) {
+        let mut gone = Vec::new();
         let mut err = None;
-        for p in [s.path.clone(), side_dir] {
-            if p.exists() {
-                if let Err(e) = gio::File::for_path(&p).trash(None::<&gio::Cancellable>) {
-                    err = Some(e);
+        for s in chosen {
+            // Close its terminal first, if open.
+            if let Some(pane) = self.pane(&s.id) {
+                self.close_pane(&pane);
+            }
+            // Trash the transcript plus its sibling folder (subagent logs, tool output).
+            let trash = |p: &std::path::Path| match p.exists() {
+                true => gio::File::for_path(p).trash(None::<&gio::Cancellable>),
+                false => Ok(()),
+            };
+            match trash(&s.path) {
+                Ok(()) => {
+                    self.layouts.borrow_mut().forget_seat(&s.id);
+                    gone.push(s.id.clone());
+                    err = trash(&s.path.with_extension("")).err().or(err);
                 }
+                Err(e) => err = Some(e),
             }
         }
-        match err {
-            Some(e) => self.toast(&format!("Couldn't remove session: {e}")),
-            None => self.toast("Session moved to Trash"),
+        match (err, chosen.len()) {
+            (Some(e), 1) => self.toast(&format!("Couldn't remove session: {e}")),
+            (Some(e), n) => self.toast(&format!("Removed {} of {n} sessions: {e}", gone.len())),
+            (None, 1) => self.toast("Session moved to Trash"),
+            (None, n) => self.toast(&format!("{n} sessions moved to Trash")),
         }
-        self.state.borrow_mut().sessions.retain(|x| x.id != s.id);
+        self.state.borrow_mut().sessions.retain(|s| !gone.contains(&s.id));
         self.rebuild_sidebar();
         self.rebuild_rows();
     }
@@ -1680,7 +1716,8 @@ fn sidebar_row(icon: &str, label: &str, tooltip: &str, count: usize, live: usize
     row
 }
 
-fn session_row(s: &Session, status: Option<Status>) -> adw::ActionRow {
+/// `ticked` is `None` unless sessions are being selected.
+fn session_row(s: &Session, status: Option<Status>, ticked: Option<bool>) -> adw::ActionRow {
     let running = status.is_some();
     let row = adw::ActionRow::new();
     row.set_use_markup(false);
@@ -1698,7 +1735,7 @@ fn session_row(s: &Session, status: Option<Status>) -> adw::ActionRow {
     }
     row.set_subtitle(&sub.join("  ·  "));
     row.set_tooltip_text(Some(&format!("{}\n{}", s.cwd, s.id)));
-    row.set_activatable(s.dir_exists);
+    row.set_activatable(s.dir_exists || ticked.is_some());
 
     let icon = gtk::Image::from_icon_name(if s.dir_exists { "utilities-terminal-symbolic" } else { "dialog-warning-symbolic" });
     icon.set_pixel_size(18);
@@ -1708,6 +1745,9 @@ fn session_row(s: &Session, status: Option<Status>) -> adw::ActionRow {
     }
     icon.set_valign(gtk::Align::Center);
     row.add_prefix(&icon);
+    if let Some(ticked) = ticked {
+        row.add_prefix(&select::tick_box(ticked));
+    }
 
     if let Some(status) = status {
         let pill = gtk::Label::new(Some(&status.label().to_uppercase()));
@@ -1715,6 +1755,9 @@ fn session_row(s: &Session, status: Option<Status>) -> adw::ActionRow {
         pill.add_css_class(status.css());
         pill.set_valign(gtk::Align::Center);
         row.add_suffix(&pill);
+    }
+    if ticked.is_some() {
+        return row; // a click only ticks it now
     }
 
     let target = s.id.to_variant();
@@ -1750,6 +1793,7 @@ fn session_row(s: &Session, status: Option<Status>) -> adw::ActionRow {
     s2.append_item(&item("Copy Resume Command", "app.copy", &target));
     menu.append_section(None, &s2);
     let s3 = gio::Menu::new();
+    s3.append_item(&item("Select", "app.select", &target));
     s3.append_item(&item("Remove Session…", "app.remove", &target));
     menu.append_section(None, &s3);
 
