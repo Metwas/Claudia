@@ -2,6 +2,7 @@
 //! `gtk::Paned`s inside a tab, so agents on the same project sit side by side.
 
 use crate::comms::Tail;
+use crate::images::Strip;
 use crate::layout::Node;
 use crate::placement::Side;
 use crate::sessions::short_path;
@@ -139,6 +140,7 @@ pub struct Pane {
     pub focus_seq: Cell<u64>,
     pub color: usize,
     pub tail: RefCell<Tail>,
+    pub images: Rc<Strip>,
     bubble: gtk::Label,
     /// Counts bubbles, so an old one's timeout doesn't hide a newer one.
     bubble_seq: Cell<u64>,
@@ -224,6 +226,8 @@ impl Pane {
         overlay.set_child(Some(&scroll));
         overlay.add_overlay(&bubble);
         root.append(&overlay);
+        let images = Strip::new();
+        root.append(&images.root);
 
         let pane = Pane {
             root,
@@ -239,6 +243,7 @@ impl Pane {
             focus_seq: Cell::new(0),
             color,
             tail: RefCell::new(Tail::new(&launch.session_id)),
+            images,
             bubble,
             bubble_seq: Cell::new(0),
             title_label,

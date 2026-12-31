@@ -22,6 +22,7 @@ Claudia is a native Linux app for [Claude Code](https://code.claude.com). It fin
 - **Splits that come back.** Open one session and the ones it was split with reopen beside it.
 - **Live status.** See which agents are working, which are waiting for you, and which have exited.
 - **Visible conversations.** When one agent messages another, both terminals light up in the other's colour.
+- **Image previews.** Pictures an agent makes or links to appear under its terminal.
 - **Four themes**, including true black for OLED screens.
 - **Updates itself** from GitHub releases, when you say so.
 
@@ -120,6 +121,10 @@ Claude Code sessions can send each other messages. Try asking one: *"Tell the ag
 
 Every agent has its own colour dot. When a message is sent, both terminals are tinted with the other agent's colour and briefly show what was said. The **⇄** button in the drawer lists messages from the agents you have open, with a ✓ once received.
 
+### Images
+
+When an agent links to an image file on your computer, or writes one, a preview appears under its terminal. Click it to see it large, or to open it in your image viewer. The **✕** hides the previews until the next image. Web links aren't loaded, and images from before you opened the session aren't shown.
+
 ## Themes
 
 <p align="center">
@@ -197,7 +202,8 @@ cargo test       # run the tests
 | `src/placement.rs` | Works out where a dragged terminal lands |
 | `src/layout.rs` | Remembers splits between runs |
 | `src/select.rs` | Selecting and removing several sessions |
-| `src/comms.rs` | Finds messages between agents in their transcripts |
+| `src/images.rs` | Previews of images agents link to |
+| `src/comms.rs` | Finds messages and image links in agents' transcripts |
 | `src/sessions.rs` | Finds and reads Claude Code sessions |
 | `src/theme.rs` | Themes and GTK theme colours |
 | `src/update.rs` | Checks for and installs updates |

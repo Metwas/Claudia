@@ -1,5 +1,6 @@
-//! Watches open agents' transcripts for messages they send each other.
+//! Watches open agents' transcripts for messages they send each other and images they link to.
 
+use crate::images::mentions_image;
 use crate::sessions::{clean_title, config_dir, projects_dir};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -12,6 +13,8 @@ pub enum Event {
     /// The agent sent a message, or handed a task to a subagent.
     Sent { msg_id: Option<String>, to: String, text: String },
     Received { msg_id: String, from: String, from_pid: Option<u64>, text: String },
+    /// The agent said something that names an image, or wrote one.
+    Image { text: String, dir: Option<String> },
 }
 
 /// Turns transcript lines into events.
@@ -19,6 +22,8 @@ pub enum Event {
 struct Parser {
     /// SendMessage calls whose result isn't in yet: tool use id -> (to, text).
     pending: HashMap<String, (String, String)>,
+    /// Images being written, until the file is there: tool use id -> path.
+    writing: HashMap<String, String>,
     /// A message can be logged twice: once queued, once delivered.
     received: HashSet<String>,
 }
@@ -27,10 +32,12 @@ impl Parser {
     fn line(&mut self, line: &str) -> Vec<Event> {
         let mut out = Vec::new();
         // Cheap pre-filter: most lines are large and irrelevant.
-        let relevant = line.contains("\"SendMessage\"")
+        let from_agent = line.contains("\"type\":\"assistant\"");
+        let relevant = (from_agent && mentions_image(line))
+            || line.contains("\"SendMessage\"")
             || line.contains("\"name\":\"Agent\"")
             || line.contains("\"kind\":\"peer\"")
-            || self.pending.keys().any(|id| line.contains(id.as_str()));
+            || self.pending.keys().chain(self.writing.keys()).any(|id| line.contains(id.as_str()));
         if !relevant {
             return out;
         }
@@ -52,6 +59,8 @@ impl Parser {
             }
         }
 
+        let own = from_agent && v.get("isSidechain").and_then(Value::as_bool) != Some(true);
+        let dir = str_at(&v, "/cwd");
         for part in v.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
             match (str_at(part, "/type").as_deref(), str_at(part, "/name").as_deref()) {
                 (Some("tool_use"), Some("SendMessage")) => {
@@ -65,7 +74,22 @@ impl Parser {
                     to: "subagent".into(),
                     text: clean_title(&str_at(part, "/input/description").unwrap_or_default()),
                 }),
+                (Some("text"), _) if own => {
+                    let text = str_at(part, "/text").filter(|t| mentions_image(t));
+                    out.extend(text.map(|text| Event::Image { text, dir: dir.clone() }));
+                }
+                (Some("tool_use"), Some("Write")) if own => {
+                    let path = str_at(part, "/input/file_path").filter(|p| mentions_image(p));
+                    if let (Some(id), Some(path)) = (str_at(part, "/id"), path) {
+                        self.writing.insert(id, path);
+                    }
+                }
                 (Some("tool_result"), _) => {
+                    let wrote = str_at(part, "/tool_use_id").and_then(|id| self.writing.remove(&id));
+                    let failed = part.get("is_error").and_then(Value::as_bool) == Some(true);
+                    if let Some(text) = wrote.filter(|_| !failed) {
+                        out.push(Event::Image { text, dir: dir.clone() });
+                    }
                     let sent = str_at(part, "/tool_use_id").and_then(|id| self.pending.remove(&id));
                     let ok = v.pointer("/toolUseResult/success").and_then(Value::as_bool) == Some(true);
                     if let (Some((to, text)), true) = (sent, ok) {
@@ -179,6 +203,23 @@ mod tests {
         let got = p.line(&format!(r#"{{"attachment":{{{origin}}}}}"#));
         assert_eq!(got, [Event::Received { msg_id: "m1".into(), from: "A".into(), from_pid: Some(7), text: "hello".into() }]);
         assert!(p.line(&format!("{{{origin}}}")).is_empty());
+    }
+
+    #[test]
+    fn images_the_agent_names_or_writes() {
+        let mut p = Parser::default();
+        let said = r#"{"type":"assistant","cwd":"/w","message":{"content":[{"type":"text","text":"See a.png"}]}}"#;
+        assert_eq!(p.line(said), [Event::Image { text: "See a.png".into(), dir: Some("/w".into()) }]);
+        assert!(p.line(&said.replace("assistant", "user")).is_empty());
+        assert!(p.line(&said.replace("\"cwd\"", "\"isSidechain\":true,\"cwd\"")).is_empty());
+        let read = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"r","name":"Read","input":{"file_path":"/w/b.png"}}]}}"#;
+        assert!(p.line(read).is_empty());
+        let write = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w1","name":"Write","input":{"file_path":"/w/b.svg"}}]}}"#;
+        let result = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w1"}]}}"#;
+        assert!(p.line(write).is_empty());
+        assert_eq!(p.line(result), [Event::Image { text: "/w/b.svg".into(), dir: None }]);
+        p.line(write);
+        assert!(p.line(&result.replace("\"w1\"", "\"w1\",\"is_error\":true")).is_empty());
     }
 
     #[test]

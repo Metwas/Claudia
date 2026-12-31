@@ -4,6 +4,7 @@
 mod agents;
 mod comms;
 mod drag;
+mod images;
 mod layout;
 mod placement;
 mod select;
@@ -87,6 +88,8 @@ const CSS: &str = r#"
 .agent-status.working { background: alpha(@success_color, 0.16); color: @success_color; }
 .agent-status.waiting, .agent-files.shared { background: alpha(@warning_color, 0.18); color: @warning_color; }
 .agent-bubble { border: 1px solid; border-radius: 10px; padding: 5px 12px; margin: 8px 16px; font-weight: bold; }
+.image-strip { padding: 6px; border-top: 1px solid alpha(currentColor, 0.12); }
+.image-card { padding: 4px; }
 .agent-pane.dragged { opacity: 0.5; }
 .drop-hint { background: alpha(@accent_bg_color, 0.30); border: 2px solid @accent_bg_color; border-radius: 10px; }
 .drop-hint > label, .drag-chip {
@@ -1210,7 +1213,16 @@ impl App {
         let panes = self.state.borrow().panes.clone();
         let mut events = Vec::new();
         for p in &panes {
-            events.extend(p.tail.borrow_mut().poll().into_iter().map(|e| (p.clone(), e)));
+            for event in p.tail.borrow_mut().poll() {
+                if let Event::Image { text, dir } = event {
+                    let dir = dir.unwrap_or_else(|| p.dir.clone());
+                    for path in images::find(&text, dir.as_ref()) {
+                        p.images.add(path, p.root.height());
+                    }
+                } else {
+                    events.push((p.clone(), event));
+                }
+            }
         }
         if events.is_empty() {
             return;
@@ -1220,6 +1232,7 @@ impl App {
         for (pane, event) in events {
             let me = (pane.title.borrow().clone(), Some(pane.color));
             match event {
+                Event::Image { .. } => {} // shown above
                 Event::Sent { msg_id, to, text } => {
                     let to = comms::bare_name(&to).to_owned();
                     // Names needn't be unique; only colour the match when it is certain.
