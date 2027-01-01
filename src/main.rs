@@ -20,7 +20,8 @@ use drag::{DropArea, Dragging};
 use layout::{Layouts, Node, Seat};
 use placement::Side;
 use select::Selection;
-use sessions::{ago, scan, shell_quote, short_path, Session};
+use sessions::{ago, by_folder, scan, shell_quote, short_path, Session};
+use std::collections::HashMap;
 use std::cell::{Cell, RefCell};
 use std::process::Command;
 use std::rc::Rc;
@@ -70,6 +71,25 @@ const CSS: &str = r#"
     font-size: 0.8em;
     font-weight: bold;
 }
+
+/* One list, drawn as a card per folder. */
+.session-list { background: none; }
+.session-list > row {
+    background-color: @card_bg_color;
+    color: @card_fg_color;
+    border: 1px solid @card_shade_color;
+    border-bottom-width: 0;
+    border-radius: 0;
+}
+.session-list > row.activatable:hover { background-image: image(alpha(currentColor, 0.04)); }
+.session-list > row.activatable:active { background-image: image(alpha(currentColor, 0.09)); }
+.session-list > row.group-start { border-top-left-radius: 12px; border-top-right-radius: 12px; }
+.session-list > row.group-end { border-bottom-width: 1px; border-bottom-left-radius: 12px; border-bottom-right-radius: 12px; }
+.folder-heading { padding: 22px 6px 8px 6px; }
+.folder-heading.first { padding-top: 0; }
+.folder-heading .name { font-weight: bold; }
+.folder-heading .path { font-size: 0.9em; opacity: 0.6; }
+
 .drawer { background: @view_bg_color; border-top: 1px solid alpha(@view_fg_color, 0.10); }
 .drawer tabbar .box { background: @headerbar_bg_color; }
 .drawer vte-terminal { padding: 8px 12px; }
@@ -140,6 +160,8 @@ struct State {
     sessions: Vec<Session>,
     /// Session ids currently shown in the list, in row order.
     row_ids: Vec<String>,
+    /// How many sessions of each folder the search and filter show.
+    shown: HashMap<String, usize>,
     /// Directory per sidebar row (None = all).
     sidebar_dirs: Vec<Option<String>>,
     dir_filter: Option<String>,
@@ -270,7 +292,7 @@ fn build(gapp: &adw::Application) {
 
     // ---- Session list ----
     let list = gtk::ListBox::new();
-    list.add_css_class("boxed-list");
+    list.add_css_class("session-list");
     list.set_selection_mode(gtk::SelectionMode::None);
     list.set_valign(gtk::Align::Start);
     let clamp = adw::Clamp::builder().maximum_size(1100).child(&list).build();
@@ -503,6 +525,7 @@ fn build(gapp: &adw::Application) {
         state: RefCell::new(State {
             sessions: vec![],
             row_ids: vec![],
+            shown: HashMap::new(),
             sidebar_dirs: vec![],
             dir_filter: None,
             panes: vec![],
@@ -525,6 +548,12 @@ fn build(gapp: &adw::Application) {
     {
         let a = app.clone();
         app.search.connect_search_changed(move |_| a.refilter());
+    }
+    {
+        let a = app.clone();
+        app.list.set_header_func(move |row, before| {
+            row.set_header(a.folder_heading(row, before).as_ref());
+        });
     }
     {
         let a = app.clone();
@@ -845,22 +874,13 @@ impl App {
         }
         counts.sort_by(|a, b| short_path(&a.0).to_lowercase().cmp(&short_path(&b.0).to_lowercase()));
         let total = self.state.borrow().sessions.len();
-        let home = dirs::home_dir().and_then(|h| h.to_str().map(str::to_owned)).unwrap_or_default();
 
         let mut dirs_vec: Vec<Option<String>> = vec![None];
         self.sidebar.remove_all();
         self.sidebar.append(&sidebar_row("view-list-symbolic", "All Sessions", "Every session on this machine", total, 0));
         for (dir, n) in &counts {
             let live = self.state.borrow().panes.iter().filter(|p| p.is_live() && project_root(&p.dir) == dir).count();
-            let (icon, label) = if *dir == home {
-                ("user-home-symbolic", "Home".to_string())
-            } else {
-                let name = std::path::Path::new(dir)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| dir.clone());
-                ("folder-symbolic", name)
-            };
+            let (icon, label) = folder_label(dir);
             self.sidebar.append(&sidebar_row(icon, &label, &short_path(dir), *n, live));
             dirs_vec.push(Some(dir.clone()));
         }
@@ -891,18 +911,33 @@ impl App {
             return;
         }
         self.keep_place();
+        self.list.remove_all();
+        let ids = by_folder(&self.state.borrow().sessions).iter().map(|s| s.id.clone()).collect();
+        self.state.borrow_mut().row_ids = ids;
         let st = self.state.borrow();
         self.selection.keep_only(&st.sessions);
-        self.list.remove_all();
-        let mut ids = Vec::new();
-        for s in &st.sessions {
+        for s in by_folder(&st.sessions) {
             let status = st.panes.iter().find(|p| p.session_id == s.id).map(|p| p.status.get());
             self.list.append(&session_row(s, status, self.selection.ticked(&s.id)));
-            ids.push(s.id.clone());
         }
         drop(st);
-        self.state.borrow_mut().row_ids = ids;
         self.refilter();
+    }
+
+    /// The heading above a row that starts a folder. None are needed when showing
+    /// just one folder, as the title bar names it.
+    fn folder_heading(&self, row: &gtk::ListBoxRow, before: Option<&gtk::ListBoxRow>) -> Option<gtk::Widget> {
+        let dir = |r: &gtk::ListBoxRow| self.row_id(r).and_then(|id| self.session(&id)).map(|s| s.cwd);
+        let here = dir(row)?;
+        if self.state.borrow().dir_filter.is_some() || before.and_then(dir).as_ref() == Some(&here) {
+            return None;
+        }
+        let count = self.state.borrow().shown.get(&here).copied().unwrap_or(0);
+        let heading = folder_heading(&here, count);
+        if before.is_none() {
+            heading.add_css_class("first");
+        }
+        Some(heading.upcast())
     }
 
     /// Call before replacing rows. GTK loses the focused row and scrolls elsewhere,
@@ -942,6 +977,9 @@ impl App {
         let Some(old) = self.list.row_at_index(idx as i32) else { return };
         let row = session_row(&s, status, self.selection.ticked(id));
         row.set_visible(old.is_visible());
+        for class in ["group-start", "group-end"].into_iter().filter(|c| old.has_css_class(c)) {
+            row.add_css_class(class);
+        }
         self.keep_place();
         self.list.remove(&old);
         self.list.insert(&row, idx as i32);
@@ -950,7 +988,8 @@ impl App {
     fn refilter(&self) {
         let st = self.state.borrow();
         let q = self.search.text().to_lowercase();
-        let mut visible = 0;
+        let mut shown: HashMap<String, usize> = HashMap::new();
+        let mut last: Option<(gtk::ListBoxRow, &str)> = None;
         for (i, id) in st.row_ids.iter().enumerate() {
             let Some(row) = self.list.row_at_index(i as i32) else { continue };
             let Some(s) = st.sessions.iter().find(|s| &s.id == id) else { continue };
@@ -960,8 +999,25 @@ impl App {
                     || s.cwd.to_lowercase().contains(&q)
                     || s.branch.to_lowercase().contains(&q));
             row.set_visible(show);
-            visible += show as usize;
+            row.remove_css_class("group-start");
+            row.remove_css_class("group-end");
+            if !show {
+                continue;
+            }
+            *shown.entry(s.cwd.clone()).or_default() += 1;
+            // Round the corners where one folder's card ends and the next begins.
+            if last.as_ref().is_none_or(|(_, dir)| *dir != s.cwd) {
+                row.add_css_class("group-start");
+                if let Some((end, _)) = &last {
+                    end.add_css_class("group-end");
+                }
+            }
+            last = Some((row, &s.cwd));
         }
+        if let Some((end, _)) = &last {
+            end.add_css_class("group-end");
+        }
+        let visible: usize = shown.values().sum();
         let heading = match &st.dir_filter {
             Some(d) => short_path(d),
             None => "All Sessions".into(),
@@ -972,6 +1028,8 @@ impl App {
             self.stack.set_visible_child_name(if visible == 0 { "empty" } else { "list" });
         }
         drop(st);
+        self.state.borrow_mut().shown = shown;
+        self.list.invalidate_headers();
         self.selection_changed();
     }
 
@@ -1702,6 +1760,41 @@ fn message_row(m: &Message) -> gtk::ListBoxRow {
     gtk::ListBoxRow::builder().child(&b).activatable(false).build()
 }
 
+/// Icon and short name for a project folder.
+fn folder_label(dir: &str) -> (&'static str, String) {
+    if dirs::home_dir().is_some_and(|h| h == std::path::Path::new(dir)) {
+        ("user-home-symbolic", "Home".into())
+    } else {
+        let name = std::path::Path::new(dir).file_name().map(|n| n.to_string_lossy().into_owned());
+        ("folder-symbolic", name.unwrap_or_else(|| dir.to_owned()))
+    }
+}
+
+/// Names the folder above its sessions in the list.
+fn folder_heading(dir: &str, count: usize) -> gtk::Box {
+    let (icon, label) = folder_label(dir);
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    b.add_css_class("folder-heading");
+    b.append(&gtk::Image::from_icon_name(icon));
+    let name = gtk::Label::new(Some(&label));
+    name.add_css_class("name");
+    b.append(&name);
+    let path = gtk::Label::builder()
+        .label(short_path(dir))
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(pango::EllipsizeMode::Middle)
+        .tooltip_text(dir)
+        .build();
+    path.add_css_class("path");
+    b.append(&path);
+    let badge = gtk::Label::new(Some(&count.to_string()));
+    badge.add_css_class("count-badge");
+    badge.set_valign(gtk::Align::Center);
+    b.append(&badge);
+    b
+}
+
 fn sidebar_row(icon: &str, label: &str, tooltip: &str, count: usize, live: usize) -> gtk::ListBoxRow {
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     b.set_margin_top(4);
@@ -1737,7 +1830,8 @@ fn session_row(s: &Session, status: Option<Status>, ticked: Option<bool>) -> adw
     row.set_title(&s.title);
     row.set_title_lines(1);
     row.set_subtitle_lines(1);
-    let mut sub = vec![short_path(&s.cwd)];
+    // The folder is in the heading above, or the title bar.
+    let mut sub = Vec::new();
     if !s.branch.is_empty() && s.branch != "HEAD" {
         sub.push(format!("⎇ {}", s.branch));
     }

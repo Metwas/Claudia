@@ -15,7 +15,7 @@ Claudia is a native Linux app for [Claude Code](https://code.claude.com). It fin
 
 ## Features
 
-- **All your sessions in one place.** Browse by project, search titles, folders and branches, and resume with one click.
+- **All your sessions in one place.** Grouped by project folder, with the one you used last on top. Search titles, folders and branches, and resume with one click.
 - **Quick clean-up.** Select several sessions and remove them together.
 - **Split terminals.** Put agents next to each other, sharing the same files or each in its own git worktree.
 - **Drag to arrange.** Drag a terminal or tab where you want it, with a preview of where it will land.

@@ -156,6 +156,19 @@ pub fn scan() -> Vec<Session> {
     out
 }
 
+/// Sessions gathered by folder, keeping their order otherwise. With the newest
+/// first, as `scan` returns them, so are the folders.
+pub fn by_folder(sessions: &[Session]) -> Vec<&Session> {
+    let mut place = HashMap::new();
+    for s in sessions {
+        let next = place.len();
+        place.entry(s.cwd.as_str()).or_insert(next);
+    }
+    let mut out: Vec<&Session> = sessions.iter().collect();
+    out.sort_by_key(|s| place[s.cwd.as_str()]); // stable
+    out
+}
+
 pub fn ago(t: SystemTime) -> String {
     let s = SystemTime::now().duration_since(t).map(|d| d.as_secs()).unwrap_or(0);
     match s {
@@ -181,6 +194,23 @@ pub fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn groups_by_folder_newest_first() {
+        let s = |id: &str, cwd: &str| super::Session {
+            id: id.into(),
+            path: Default::default(),
+            cwd: cwd.into(),
+            title: String::new(),
+            branch: String::new(),
+            modified: std::time::UNIX_EPOCH,
+            messages: 1,
+            dir_exists: true,
+        };
+        let all = [s("1", "/b"), s("2", "/a"), s("3", "/b"), s("4", "/c"), s("5", "/a")];
+        let ids: Vec<&str> = super::by_folder(&all).iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["1", "3", "2", "5", "4"]);
+    }
+
     #[test]
     #[ignore = "timing check against real sessions"]
     fn rescan_speed() {
